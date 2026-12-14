@@ -1,0 +1,26 @@
+# Backend endpoints (compute shape only; permissions live in policies.yml / proxies.yml).
+runtime: js
+
+endpoints:
+  - name: sync
+    script: backend/sync.js
+    description: "Pull MISP or STIX/TAXII, curate, and publish IOC lookups to
+      Search, Stream and Edge (and optionally share to TAXII). Also the
+      scheduler tick."
+    timeout: 900
+    memory: 1024
+  - name: preview
+    script: backend/preview.js
+    description: "Dry run: fetch and curate a sample without publishing anything."
+    timeout: 60
+    memory: 512
+  - name: test-source
+    script: backend/test-source.js
+    description: "Check a source: MISP getVersion + a 1-row search, or TAXII
+      discovery + collections + one page."
+    timeout: 60
+  - name: sightings
+    script: backend/sightings.js
+    description: "Record sightings in MISP, or STIX sightings in a writable TAXII
+      collection, for confirmed hits."
+    timeout: 120

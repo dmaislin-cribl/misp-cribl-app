@@ -1,0 +1,1650 @@
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// backend/test-source.ts
+var test_source_exports = {};
+__export(test_source_exports, {
+  onRequest: () => onRequest
+});
+module.exports = __toCommonJS(test_source_exports);
+
+// shared/stix.ts
+var TLP_BY_ID = {
+  // TLP 1.0, STIX 2.1 section 7.2.1.4
+  "marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9": "clear",
+  "marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da": "green",
+  "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82": "amber",
+  "marking-definition--5e57c739-391a-4eb3-b6be-7d15ca92d5ed": "red",
+  // TLP 2.0
+  "marking-definition--94868c89-83c2-464b-929b-a1a8aa3c8487": "clear",
+  "marking-definition--bab4a63c-aed9-4cf5-a766-dfca5abac2bb": "green",
+  "marking-definition--55d920b0-5e8b-4f79-9ee9-91f868d9b421": "amber",
+  "marking-definition--939a9414-2ddd-4d32-a0cd-375ea402b003": "amber+strict",
+  "marking-definition--e828b379-4e03-4974-9ac4-e53a884c97c1": "red"
+};
+function tlpWord(s) {
+  const m = /(clear|white|green|amber\+strict|amber|red)/i.exec(s);
+  if (!m)
+    return void 0;
+  const w = m[1].toLowerCase();
+  return w === "white" ? "clear" : w;
+}
+function markingTlp(id, obj) {
+  if (TLP_BY_ID[id])
+    return TLP_BY_ID[id];
+  if (!obj)
+    return void 0;
+  const def = obj.definition;
+  if (obj.definition_type === "tlp" && def?.tlp)
+    return tlpWord(def.tlp);
+  for (const ext of Object.values(obj.extensions ?? {}))
+    if (ext?.tlp_2_0)
+      return tlpWord(ext.tlp_2_0);
+  if (typeof obj.name === "string" && /^TLP\s*:/i.test(obj.name))
+    return tlpWord(obj.name);
+  return void 0;
+}
+var KEYWORDS = /* @__PURE__ */ new Set(["AND", "OR", "NOT", "IN", "LIKE", "MATCHES", "ISSUBSET", "ISSUPERSET", "EXISTS", "FOLLOWEDBY", "WITHIN", "REPEATS", "TIMES", "SECONDS", "START", "STOP"]);
+function tokenize(src) {
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    if ("[](),".includes(c)) {
+      out.push({ k: "punct", v: c });
+      i++;
+      continue;
+    }
+    const op = /^(!=|<=|>=|=|<|>)/.exec(src.slice(i));
+    if (op) {
+      out.push({ k: "op", v: op[1] });
+      i += op[1].length;
+      continue;
+    }
+    const pre = /^[hbt]'/.exec(src.slice(i));
+    if (c === "'" || pre) {
+      if (pre)
+        i++;
+      i++;
+      let s = "";
+      while (i < src.length && src[i] !== "'") {
+        if (src[i] === "\\" && i + 1 < src.length) {
+          s += src[i + 1];
+          i += 2;
+        } else
+          s += src[i++];
+      }
+      if (i >= src.length)
+        throw new Error("Unterminated string in pattern");
+      i++;
+      out.push({ k: "str", v: s });
+      continue;
+    }
+    const path = /^[a-z0-9_-]+:(?:[a-z0-9_-]+|'[^']*'|\[(?:\*|\d+)\]|\.)+/i.exec(src.slice(i));
+    if (path) {
+      out.push({ k: "path", v: path[0] });
+      i += path[0].length;
+      continue;
+    }
+    const num = /^-?\d+(?:\.\d+)?/.exec(src.slice(i));
+    if (num) {
+      out.push({ k: "num", v: num[0] });
+      i += num[0].length;
+      continue;
+    }
+    const word = /^[A-Za-z]+/.exec(src.slice(i));
+    if (word) {
+      const w = word[0];
+      if (KEYWORDS.has(w.toUpperCase()))
+        out.push({ k: "kw", v: w.toUpperCase() });
+      else if (/^(true|false)$/i.test(w))
+        out.push({ k: "bool", v: w.toLowerCase() });
+      else
+        throw new Error(`Unexpected word "${w}" in pattern`);
+      i += w.length;
+      continue;
+    }
+    throw new Error(`Unexpected character "${c}" in pattern`);
+  }
+  return out;
+}
+function parsePattern(pattern) {
+  const toks = tokenize(pattern);
+  let p = 0;
+  const peek = () => toks[p];
+  const isKw = (v) => peek()?.k === "kw" && peek().v === v;
+  const isP = (v) => peek()?.k === "punct" && peek().v === v;
+  const expect = (v) => {
+    if (!isP(v))
+      throw new Error(`Expected "${v}" in pattern`);
+    p++;
+  };
+  const value = () => {
+    const t = peek();
+    if (!t)
+      throw new Error("Pattern ends early");
+    if (t.k === "punct" && t.v === "(") {
+      p++;
+      const vals = [];
+      while (!isP(")")) {
+        vals.push(...value());
+        if (isP(","))
+          p++;
+      }
+      p++;
+      return vals;
+    }
+    if (t.k === "str" || t.k === "num" || t.k === "bool") {
+      p++;
+      return [t.v];
+    }
+    throw new Error("Expected a value in pattern");
+  };
+  const cmpUnit = () => {
+    if (isP("(")) {
+      p++;
+      const n = cmpOr();
+      expect(")");
+      return n;
+    }
+    if (isKw("EXISTS")) {
+      p++;
+      const path2 = peek();
+      p++;
+      return { t: "cmp", path: path2?.v ?? "", op: "EXISTS", neg: false, values: [] };
+    }
+    let neg = false;
+    if (isKw("NOT")) {
+      neg = true;
+      p++;
+    }
+    const path = peek();
+    if (path?.k !== "path")
+      throw new Error("Expected an object path in pattern");
+    p++;
+    if (isKw("NOT")) {
+      neg = !neg;
+      p++;
+    }
+    const opTok = peek();
+    if (!opTok || opTok.k !== "op" && opTok.k !== "kw")
+      throw new Error("Expected a comparison operator in pattern");
+    p++;
+    return { t: "cmp", path: path.v, op: opTok.v, neg, values: value() };
+  };
+  const cmpAnd = () => {
+    const a = [cmpUnit()];
+    while (isKw("AND")) {
+      p++;
+      a.push(cmpUnit());
+    }
+    return a.length === 1 ? a[0] : { t: "cmp-and", a };
+  };
+  function cmpOr() {
+    const a = [cmpAnd()];
+    while (isKw("OR")) {
+      p++;
+      a.push(cmpAnd());
+    }
+    return a.length === 1 ? a[0] : { t: "cmp-or", a };
+  }
+  const obsUnit = () => {
+    let n;
+    if (isP("[")) {
+      p++;
+      n = cmpOr();
+      expect("]");
+    } else if (isP("(")) {
+      p++;
+      n = obsOr();
+      expect(")");
+    } else
+      throw new Error('Expected "[" to start an observation');
+    while (isKw("WITHIN") || isKw("REPEATS") || isKw("START")) {
+      const q = peek().v;
+      p++;
+      if (q === "START") {
+        p++;
+        if (isKw("STOP"))
+          p += 2;
+      } else
+        p += 2;
+      n = { t: "qual", q, inner: n };
+    }
+    return n;
+  };
+  const obsFollow = () => {
+    const a = [obsUnit()];
+    while (isKw("FOLLOWEDBY")) {
+      p++;
+      a.push(obsUnit());
+    }
+    return a.length === 1 ? a[0] : { t: "follow", a };
+  };
+  const obsAnd = () => {
+    const a = [obsFollow()];
+    while (isKw("AND")) {
+      p++;
+      a.push(obsFollow());
+    }
+    return a.length === 1 ? a[0] : { t: "obs-and", a };
+  };
+  function obsOr() {
+    const a = [obsAnd()];
+    while (isKw("OR")) {
+      p++;
+      a.push(obsAnd());
+    }
+    return a.length === 1 ? a[0] : { t: "obs-or", a };
+  }
+  const root = obsOr();
+  if (p < toks.length)
+    throw new Error("Unexpected text after the pattern");
+  return root;
+}
+var HASH_TYPES = { md5: "md5", "sha-1": "sha1", sha1: "sha1", "sha-256": "sha256", sha256: "sha256", "sha-512": "sha512", sha512: "sha512", "sha-384": "sha384", sha384: "sha384" };
+function looksIp(v) {
+  return /^\d{1,3}(\.\d{1,3}){3}(\/\d+)?$/.test(v) || /^[0-9a-f:]+(\/\d+)?$/i.test(v) && v.includes(":");
+}
+function normPath(path) {
+  return path.replace(/'/g, "").toLowerCase();
+}
+function mapComparison(path, value) {
+  const np = normPath(path);
+  const [obj, prop = ""] = np.split(/:(.*)/s);
+  const ipItem = (type) => {
+    const m = /^(.+)\/(\d+)$/.exec(value);
+    if (m) {
+      const full = m[1].includes(":") ? 128 : 32;
+      if (Number(m[2]) === full)
+        return { item: { type, value: m[1] } };
+      return { issue: `CIDR range ${value}: lookups match exact values` };
+    }
+    return { item: { type, value } };
+  };
+  switch (obj) {
+    case "ipv4-addr":
+    case "ipv6-addr":
+      return prop === "value" ? ipItem("ip-dst") : {};
+    case "domain-name":
+      if (prop === "value")
+        return { item: { type: "domain", value } };
+      if (/^resolves_to_refs\[[*\d]+\]\.value$/.test(prop))
+        return looksIp(value) ? ipItem("ip-dst") : {};
+      return {};
+    case "url":
+      return prop === "value" ? { item: { type: "url", value } } : {};
+    case "file": {
+      const m = /^hashes\.(.+)$/.exec(prop);
+      if (!m)
+        return {};
+      const t = HASH_TYPES[m[1]];
+      return t ? { item: { type: t, value: value.toLowerCase() } } : { issue: `Hash type ${m[1]} is not published as a lookup` };
+    }
+    case "email-addr":
+      return prop === "value" ? { item: { type: "email-src", value } } : {};
+    case "email-message":
+      if (prop === "from_ref.value" || prop === "sender_ref.value")
+        return { item: { type: "email-src", value } };
+      if (/^(to|cc|bcc)_refs\[[*\d]+\]\.value$/.test(prop))
+        return { item: { type: "email-dst", value } };
+      return {};
+    case "network-traffic":
+      if (prop === "dst_ref.value")
+        return looksIp(value) ? ipItem("ip-dst") : { item: { type: "domain", value } };
+      if (prop === "src_ref.value")
+        return looksIp(value) ? ipItem("ip-src") : { item: { type: "domain", value } };
+      return {};
+    default:
+      return { issue: `Object type ${obj} is not published as a lookup` };
+  }
+}
+function extract(n) {
+  switch (n.t) {
+    case "obs-or":
+    case "cmp-or": {
+      const parts = n.a.map(extract);
+      return { items: parts.flatMap((x) => x.items), issues: parts.flatMap((x) => x.issues) };
+    }
+    case "obs-and":
+      return { items: [], issues: ["Needs several observations together (AND between [ ] groups); a single lookup row cannot express it"] };
+    case "follow":
+      return { items: [], issues: ["Uses FOLLOWEDBY (a sequence of events); a lookup cannot express it"] };
+    case "qual":
+      return { items: [], issues: [`Uses ${n.q} (a time or repeat condition); a lookup cannot express it`] };
+    case "cmp-and": {
+      const parts = n.a.map(extract);
+      const items = parts.flatMap((x) => x.items);
+      return { items, issues: items.length ? [] : parts.flatMap((x) => x.issues) };
+    }
+    case "cmp": {
+      if (n.neg)
+        return { items: [], issues: ["Negated comparison"] };
+      if (n.op === "=" || n.op === "IN") {
+        const out = { items: [], issues: [] };
+        for (const v of n.values) {
+          const r = mapComparison(n.path, v);
+          if (r.item)
+            out.items.push(r.item);
+          else if (r.issue)
+            out.issues.push(r.issue);
+        }
+        return out;
+      }
+      return { items: [], issues: [`Uses ${n.op} (not an exact value)`] };
+    }
+  }
+}
+function patternToItems(pattern) {
+  let ast;
+  try {
+    ast = parsePattern(pattern);
+  } catch (err) {
+    return { items: [], unsupported: `Pattern could not be parsed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const ex = extract(ast);
+  const seen = /* @__PURE__ */ new Set();
+  const items = ex.items.filter((i) => {
+    const k = `${i.type}|${i.value}`;
+    if (seen.has(k))
+      return false;
+    seen.add(k);
+    return true;
+  });
+  return items.length ? { items } : { items: [], unsupported: ex.issues[0] ?? "Pattern has no value a lookup can match" };
+}
+function str(v) {
+  return typeof v === "string" && v ? v : void 0;
+}
+function arr(v) {
+  return Array.isArray(v) ? v : [];
+}
+function galaxyTag(o) {
+  const name = str(o.name);
+  if (!name)
+    return void 0;
+  const q = name.replace(/"/g, "'");
+  switch (o.type) {
+    case "attack-pattern": {
+      const ref = arr(o.external_references).find((r) => r.source_name === "mitre-attack" && r.external_id);
+      return ref ? `misp-galaxy:mitre-attack-pattern="${q} - ${ref.external_id}"` : `misp-galaxy:attack-pattern="${q}"`;
+    }
+    case "malware":
+      return `misp-galaxy:malware="${q}"`;
+    case "threat-actor":
+    case "intrusion-set":
+      return `misp-galaxy:threat-actor="${q}"`;
+    case "tool":
+      return `misp-galaxy:tool="${q}"`;
+    case "campaign":
+      return `misp-galaxy:campaign="${q}"`;
+    default:
+      return void 0;
+  }
+}
+function mispMeta(labels) {
+  const out = { rest: [] };
+  for (const l of labels) {
+    const m = /^misp:(type|category|to_ids)="(.*)"$/i.exec(l);
+    if (!m) {
+      out.rest.push(l);
+      continue;
+    }
+    if (m[1].toLowerCase() === "type")
+      out.type = m[2];
+    else if (m[1].toLowerCase() === "category")
+      out.category = m[2];
+    else
+      out.toIds = /^true$/i.test(m[2]);
+  }
+  return out;
+}
+function stixToAttributes(objects, now) {
+  const byId = /* @__PURE__ */ new Map();
+  const byType = {};
+  for (const o of objects) {
+    if (!o || typeof o !== "object" || typeof o.id !== "string")
+      continue;
+    byType[o.type] = (byType[o.type] ?? 0) + 1;
+    const prev = byId.get(o.id);
+    if (!prev || String(o.modified ?? "") >= String(prev.modified ?? ""))
+      byId.set(o.id, o);
+  }
+  const all = [...byId.values()];
+  const identityName = (ref) => {
+    const o = typeof ref === "string" ? byId.get(ref) : void 0;
+    return o && o.type === "identity" ? str(o.name) : void 0;
+  };
+  const tlpOf = (o) => {
+    let best;
+    const rank = ["clear", "green", "amber", "amber+strict", "red"];
+    for (const ref of arr(o.object_marking_refs)) {
+      const t = markingTlp(ref, byId.get(ref));
+      if (t && (!best || rank.indexOf(t) > rank.indexOf(best)))
+        best = t;
+    }
+    return best;
+  };
+  const container = /* @__PURE__ */ new Map();
+  const containerTags = /* @__PURE__ */ new Map();
+  for (const c of all) {
+    if (c.type !== "report" && c.type !== "grouping")
+      continue;
+    const refs = arr(c.object_refs);
+    const tags = refs.map((r) => byId.get(r)).filter((x) => !!x).map(galaxyTag).filter((x) => !!x);
+    containerTags.set(c.id, [...arr(c.labels).filter((l) => typeof l === "string"), ...tags]);
+    for (const r of refs)
+      if (!container.has(r))
+        container.set(r, c);
+  }
+  const relTags = /* @__PURE__ */ new Map();
+  for (const r of all) {
+    if (r.type !== "relationship")
+      continue;
+    const src = str(r.source_ref);
+    const tgt = typeof r.target_ref === "string" ? byId.get(r.target_ref) : void 0;
+    if (!src || !tgt)
+      continue;
+    const t = galaxyTag(tgt);
+    if (t)
+      relTags.set(src, [...relTags.get(src) ?? [], t]);
+  }
+  const sightedAt = /* @__PURE__ */ new Map();
+  for (const s of all) {
+    if (s.type !== "sighting")
+      continue;
+    const ref = str(s.sighting_of_ref);
+    const at = str(s.last_seen) ?? str(s.modified);
+    if (ref && at && (!sightedAt.has(ref) || at > sightedAt.get(ref)))
+      sightedAt.set(ref, at);
+  }
+  const attrs = [];
+  const stats = { objects: objects.length, byType, indicators: 0, observables: 0, rows: 0, unsupported: 0 };
+  const baseFor = (o) => {
+    const c = container.get(o.id);
+    const labels = arr(o.labels).filter((l) => typeof l === "string");
+    const meta = mispMeta(labels);
+    const tlp = tlpOf(o) ?? (c ? tlpOf(c) : void 0);
+    const tags = [
+      ...meta.rest,
+      ...arr(o.indicator_types).map((t) => `stix:indicator-type="${String(t)}"`),
+      ...tlp && !meta.rest.some((l) => /^tlp:/i.test(l)) ? [`tlp:${tlp}`] : [],
+      ...relTags.get(o.id) ?? [],
+      ...c ? containerTags.get(c.id) ?? [] : []
+    ];
+    const modified = str(o.modified) ?? str(o.created);
+    const seen = sightedAt.get(o.id);
+    const confidence = typeof o.confidence === "number" ? o.confidence : c && typeof c.confidence === "number" ? c.confidence : void 0;
+    return {
+      meta,
+      tags: [...new Set(tags)].map((name) => ({ name })),
+      confidence,
+      lastSeen: seen && (!modified || seen > modified) ? seen : modified,
+      event: {
+        uuid: c?.id ?? o.id,
+        info: str(c?.name) ?? str(o.name) ?? str(o.description)?.slice(0, 160) ?? `STIX ${o.type}`,
+        published: true,
+        publish_timestamp: str(c?.published) ?? str(c?.modified) ?? modified,
+        Orgc: { name: identityName(o.created_by_ref) ?? identityName(c?.created_by_ref) ?? "" }
+      }
+    };
+  };
+  for (const o of all) {
+    if (o.type === "indicator") {
+      stats.indicators++;
+      const b = baseFor(o);
+      const pattern = str(o.pattern) ?? "";
+      const ptype = str(o.pattern_type) ?? "stix";
+      const res = ptype !== "stix" ? { items: [], unsupported: `Pattern language ${ptype} is not STIX patterning` } : patternToItems(pattern);
+      const common = {
+        uuid: o.id,
+        to_ids: b.meta.toIds ?? true,
+        category: b.meta.category,
+        timestamp: str(o.modified) ?? str(o.created),
+        first_seen: str(o.valid_from) ?? str(o.created),
+        last_seen: b.lastSeen,
+        deleted: o.revoked === true,
+        Event: b.event,
+        Tag: b.tags,
+        confidence: b.confidence,
+        valid_until: str(o.valid_until)
+      };
+      if (!res.items.length) {
+        stats.unsupported++;
+        attrs.push({ ...common, type: "stix-pattern", value: pattern.slice(0, 200) || o.id, _unsupported: res.unsupported });
+        continue;
+      }
+      for (const it of res.items) {
+        const type = b.meta.type && res.items.length === 1 && (b.meta.type === it.type || b.meta.type.startsWith(`${it.type.split("-")[0]}`)) ? b.meta.type : it.type;
+        attrs.push({ ...common, type: type.includes("|") ? it.type : type, value: it.value });
+        stats.rows++;
+      }
+    } else if (o.type === "observed-data") {
+      const b = baseFor(o);
+      const scos = [];
+      const inline = o.objects;
+      if (inline && typeof inline === "object")
+        scos.push(...Object.values(inline));
+      for (const ref of arr(o.object_refs)) {
+        const sco2 = byId.get(ref);
+        if (sco2)
+          scos.push(sco2);
+      }
+      const resolve = (ref) => typeof ref !== "string" ? void 0 : inline?.[ref] ?? byId.get(ref);
+      for (const sco2 of scos) {
+        for (const it of scoItems(sco2, resolve)) {
+          stats.observables++;
+          stats.rows++;
+          attrs.push({
+            uuid: o.id,
+            type: b.meta.type && b.meta.type === it.type ? b.meta.type : it.type,
+            value: it.value,
+            to_ids: b.meta.toIds ?? false,
+            category: b.meta.category,
+            timestamp: str(o.modified) ?? str(o.created),
+            first_seen: str(o.first_observed) ?? str(o.created),
+            last_seen: str(o.last_observed) ?? b.lastSeen,
+            deleted: o.revoked === true,
+            Event: b.event,
+            Tag: b.tags,
+            confidence: b.confidence
+          });
+        }
+      }
+    }
+  }
+  return { attrs, stats };
+}
+function scoItems(sco2, resolve) {
+  const v = str(sco2.value);
+  switch (sco2.type) {
+    case "ipv4-addr":
+    case "ipv6-addr":
+      return v ? [mapComparison(`${sco2.type}:value`, v).item].filter((x) => !!x) : [];
+    case "domain-name":
+      return v ? [{ type: "domain", value: v }] : [];
+    case "url":
+      return v ? [{ type: "url", value: v }] : [];
+    case "email-addr":
+      return v ? [{ type: "email-src", value: v }] : [];
+    case "file":
+      return Object.entries(sco2.hashes ?? {}).map(([k, h]) => ({ t: HASH_TYPES[k.toLowerCase()], h })).filter((x) => x.t && typeof x.h === "string").map((x) => ({ type: x.t, value: x.h.toLowerCase() }));
+    case "network-traffic": {
+      const dst = resolve(sco2.dst_ref);
+      return dst ? scoItems(dst, resolve).map((i) => i.type === "ip-dst" ? i : i) : [];
+    }
+    default:
+      return [];
+  }
+}
+function objectsFromJson(data) {
+  if (Array.isArray(data))
+    return data.filter((o) => o && typeof o === "object" && "type" in o);
+  if (!data || typeof data !== "object")
+    return [];
+  const d = data;
+  if (Array.isArray(d.objects))
+    return d.objects;
+  if (typeof d.type === "string" && "id" in d)
+    return [d];
+  return [];
+}
+function sha1(bytes) {
+  const ml = bytes.length * 8;
+  const withPad = new Uint8Array(bytes.length + 9 + 63 >> 6 << 6);
+  withPad.set(bytes);
+  withPad[bytes.length] = 128;
+  const dv = new DataView(withPad.buffer);
+  dv.setUint32(withPad.length - 4, ml >>> 0);
+  dv.setUint32(withPad.length - 8, Math.floor(ml / 2 ** 32));
+  let h0 = 1732584193, h1 = 4023233417, h2 = 2562383102, h3 = 271733878, h4 = 3285377520;
+  const w = new Uint32Array(80);
+  for (let off = 0; off < withPad.length; off += 64) {
+    for (let i = 0; i < 16; i++)
+      w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = x << 1 | x >>> 31;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      const [f, k] = i < 20 ? [b & c | ~b & d, 1518500249] : i < 40 ? [b ^ c ^ d, 1859775393] : i < 60 ? [b & c | b & d | c & d, 2400959708] : [b ^ c ^ d, 3395469782];
+      const t = (a << 5 | a >>> 27) + f + e + k + w[i] >>> 0;
+      e = d;
+      d = c;
+      c = b << 30 | b >>> 2;
+      b = a;
+      a = t;
+    }
+    h0 = h0 + a >>> 0;
+    h1 = h1 + b >>> 0;
+    h2 = h2 + c >>> 0;
+    h3 = h3 + d >>> 0;
+    h4 = h4 + e >>> 0;
+  }
+  const out = new Uint8Array(20);
+  const odv = new DataView(out.buffer);
+  [h0, h1, h2, h3, h4].forEach((h, i) => odv.setUint32(i * 4, h));
+  return out;
+}
+var NAMESPACE = "a9b1c6f2-2f7d-4f0e-8d55-6c1f9e3b7a40";
+function uuidv5(name, namespace = NAMESPACE) {
+  const ns = namespace.replace(/-/g, "").match(/../g).map((h2) => parseInt(h2, 16));
+  const nameBytes = new TextEncoder().encode(name);
+  const buf = new Uint8Array(ns.length + nameBytes.length);
+  buf.set(ns);
+  buf.set(nameBytes, ns.length);
+  const h = sha1(buf).slice(0, 16);
+  h[6] = h[6] & 15 | 80;
+  h[8] = h[8] & 63 | 128;
+  const hex2 = [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex2.slice(0, 8)}-${hex2.slice(8, 12)}-${hex2.slice(12, 16)}-${hex2.slice(16, 20)}-${hex2.slice(20)}`;
+}
+
+// shared/types.ts
+function isStixSource(s) {
+  return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii";
+}
+
+// shared/normalize.ts
+var TYPE_BUCKET = {
+  "ip-src": "ip",
+  "ip-dst": "ip",
+  "ip-src|port": "ip",
+  "ip-dst|port": "ip",
+  domain: "domain",
+  hostname: "domain",
+  "hostname|port": "domain",
+  url: "url",
+  uri: "url",
+  md5: "hash",
+  sha1: "hash",
+  sha224: "hash",
+  sha256: "hash",
+  sha384: "hash",
+  sha512: "hash",
+  imphash: "hash",
+  "filename|md5": "hash",
+  "filename|sha1": "hash",
+  "filename|sha256": "hash",
+  "filename|sha512": "hash",
+  "email-src": "email",
+  "email-dst": "email",
+  email: "email",
+  "email-reply-to": "email"
+};
+function explode(type, value) {
+  const v = String(value ?? "").trim();
+  if (!v)
+    return [];
+  if (type === "domain|ip") {
+    const [d, ip2] = v.split("|");
+    return [
+      ...d ? [{ bucket: "domain", indicator: d.toLowerCase() }] : [],
+      ...ip2 ? [{ bucket: "ip", indicator: ip2 }] : []
+    ];
+  }
+  const bucket = TYPE_BUCKET[type];
+  if (!bucket)
+    return [];
+  let ind = v;
+  if (type.endsWith("|port"))
+    ind = v.split("|")[0];
+  else if (type.startsWith("filename|"))
+    ind = v.split("|")[1] ?? "";
+  if (!ind)
+    return [];
+  if (bucket === "domain" || bucket === "email" || bucket === "hash")
+    ind = ind.toLowerCase();
+  return [{ bucket, indicator: ind }];
+}
+var WARNINGLIST_NAMES = {
+  rfc: "RFC 1918 / RFC 5735 special-use ranges",
+  dns: "Public DNS resolvers",
+  top: "Top 1000 popular domains (Tranco subset)",
+  cloud: "Cloud and CDN provider domains",
+  empty: "Hashes of empty / well-known files"
+};
+var PUBLIC_DNS = /* @__PURE__ */ new Set(["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112", "208.67.222.222", "208.67.220.220", "4.2.2.2"]);
+var TOP_DOMAINS = [
+  "google.com",
+  "youtube.com",
+  "facebook.com",
+  "microsoft.com",
+  "microsoftonline.com",
+  "office.com",
+  "office365.com",
+  "live.com",
+  "windowsupdate.com",
+  "apple.com",
+  "icloud.com",
+  "amazon.com",
+  "wikipedia.org",
+  "github.com",
+  "linkedin.com",
+  "twitter.com",
+  "x.com",
+  "zoom.us",
+  "slack.com",
+  "cribl.io",
+  "cribl.cloud"
+];
+var CLOUD_DOMAINS = ["amazonaws.com", "cloudfront.net", "akamai.net", "akamaiedge.net", "cloudflare.com", "azureedge.net", "googleusercontent.com", "gstatic.com", "fastly.net"];
+var EMPTY_HASHES = /* @__PURE__ */ new Set([
+  "d41d8cd98f00b204e9800998ecf8427e",
+  "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+]);
+function ipv4ToInt(ip2) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip2);
+  if (!m)
+    return null;
+  const p = m.slice(1).map(Number);
+  if (p.some((n) => n > 255))
+    return null;
+  return (p[0] << 24 >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3];
+}
+var SPECIAL_CIDRS = [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.2.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4]
+];
+function inSpecialRange(ip2) {
+  const n = ipv4ToInt(ip2);
+  if (n === null)
+    return ip2 === "::1" || ip2.toLowerCase().startsWith("fe80:") || ip2.toLowerCase().startsWith("fc") || ip2.toLowerCase().startsWith("fd");
+  return SPECIAL_CIDRS.some(([base, bits]) => {
+    const b = ipv4ToInt(base);
+    const mask = bits === 0 ? 0 : ~0 << 32 - bits >>> 0;
+    return (n & mask) >>> 0 === (b & mask) >>> 0;
+  });
+}
+function domainOf(bucket, indicator) {
+  if (bucket === "domain")
+    return indicator;
+  if (bucket === "url") {
+    const m = /^[a-z]+:\/\/([^/:?#]+)/i.exec(indicator);
+    return m ? m[1].toLowerCase() : null;
+  }
+  if (bucket === "email")
+    return indicator.split("@")[1] ?? null;
+  return null;
+}
+function matchesSuffix(domain2, list) {
+  return list.find((d) => domain2 === d || domain2.endsWith(`.${d}`));
+}
+function warninglistHit(bucket, indicator) {
+  if (bucket === "ip") {
+    if (inSpecialRange(indicator))
+      return WARNINGLIST_NAMES.rfc;
+    if (PUBLIC_DNS.has(indicator))
+      return WARNINGLIST_NAMES.dns;
+    return void 0;
+  }
+  if (bucket === "hash")
+    return EMPTY_HASHES.has(indicator) ? WARNINGLIST_NAMES.empty : void 0;
+  const d = domainOf(bucket, indicator);
+  if (!d)
+    return void 0;
+  if (matchesSuffix(d, TOP_DOMAINS))
+    return WARNINGLIST_NAMES.top;
+  if (matchesSuffix(d, CLOUD_DOMAINS))
+    return WARNINGLIST_NAMES.cloud;
+  return void 0;
+}
+
+// shared/demo.ts
+var OBSERVED_SCANNERS = [
+  "64.205.72.85",
+  "64.205.72.182",
+  "86.38.187.252",
+  "185.216.145.177",
+  "193.32.209.247",
+  "69.5.169.203",
+  "31.14.254.82",
+  "194.50.235.142",
+  "193.176.31.158",
+  "5.226.140.104",
+  "81.19.216.76",
+  "45.133.173.130",
+  "89.21.67.184",
+  "89.37.172.151",
+  "195.206.182.194",
+  "5.252.83.160"
+];
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = a + 1831565813 >>> 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function uuidFrom(rnd) {
+  const h = () => Math.floor(rnd() * 65536).toString(16).padStart(4, "0");
+  return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
+}
+function hex(rnd, len) {
+  let s = "";
+  while (s.length < len)
+    s += Math.floor(rnd() * 16).toString(16);
+  return s;
+}
+var WORDS = ["secure", "login", "update", "account", "verify", "cloud", "portal", "drive", "docs", "invoice", "billing", "auth", "cdn", "sync", "mail", "support", "office", "files", "share", "service", "online", "access", "id", "pay", "check"];
+var TLDS = ["top", "xyz", "click", "online", "info", "site", "live", "shop", "icu", "buzz", "cyou", "monster"];
+function domain(rnd) {
+  const w = () => WORDS[Math.floor(rnd() * WORDS.length)];
+  const n = Math.floor(rnd() * 900 + 100);
+  return `${w()}-${w()}${n}.${TLDS[Math.floor(rnd() * TLDS.length)]}`;
+}
+function ip(rnd) {
+  const firsts = [5, 23, 31, 37, 45, 46, 62, 77, 78, 79, 80, 81, 85, 87, 89, 91, 92, 93, 94, 95, 103, 104, 107, 109, 141, 146, 147, 149, 154, 156, 162, 176, 178, 179, 185, 188, 193, 194, 195, 212, 213, 217];
+  const a = firsts[Math.floor(rnd() * firsts.length)];
+  return `${a}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 253) + 2}`;
+}
+var T = {
+  scan: 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
+  vulnScan: 'misp-galaxy:mitre-attack-pattern="Vulnerability Scanning - T1595.002"',
+  bruteforce: 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
+  phishAttach: 'misp-galaxy:mitre-attack-pattern="Spearphishing Attachment - T1566.001"',
+  phishLink: 'misp-galaxy:mitre-attack-pattern="Spearphishing Link - T1566.002"',
+  web: 'misp-galaxy:mitre-attack-pattern="Web Protocols - T1071.001"',
+  ingress: 'misp-galaxy:mitre-attack-pattern="Ingress Tool Transfer - T1105"',
+  encrypt: 'misp-galaxy:mitre-attack-pattern="Data Encrypted for Impact - T1486"',
+  dos: 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
+  validAccts: 'misp-galaxy:mitre-attack-pattern="Valid Accounts - T1078"'
+};
+function specs() {
+  return [
+    {
+      info: "MS-ISAC Malicious IP addresses (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-ip", T.scan, T.bruteforce, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "ip-dst", category: "Network activity", count: 140, gen: (r) => ip(r) }],
+      extra: [
+        ...OBSERVED_SCANNERS.slice(0, 10).map((v) => ({ type: "ip-src", category: "Network activity", value: v })),
+        { type: "ip-dst", category: "Network activity", value: "8.8.8.8" },
+        { type: "ip-dst", category: "Network activity", value: "192.168.10.24" }
+      ]
+    },
+    {
+      info: "MS-ISAC Malicious Domains (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-domain", T.phishLink, T.web, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 160, gen: (r) => domain(r) }],
+      extra: [
+        { type: "domain", category: "Network activity", value: "login.microsoftonline.com" },
+        { type: "domain", category: "Network activity", value: "www.google.com" },
+        { type: "hostname", category: "Network activity", value: "d3x1abc.cloudfront.net" }
+      ]
+    },
+    {
+      info: "AlienVault OTX reputation: scanners and brute-forcers",
+      org: "AlienVault OTX",
+      tags: ["tlp:clear", "source:alienvault-otx", "feed:reputation", T.scan, T.vulnScan, 'estimative-language:confidence-in-analytic-judgment="low"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 1,
+      ids: 0.85,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 220, gen: (r) => ip(r) }],
+      extra: [...OBSERVED_SCANNERS.slice(6).map((v) => ({ type: "ip-src", category: "Network activity", value: v })), { type: "ip-src", category: "Network activity", value: "1.1.1.1" }]
+    },
+    {
+      info: "Emotet epoch 5 infrastructure: C2, payload URLs and loaders",
+      org: "CIRCL",
+      tags: ["tlp:amber", "malware:emotet", 'misp-galaxy:malpedia="Emotet"', 'misp-galaxy:threat-actor="Mummy Spider"', T.phishAttach, T.web, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 4,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst|port", category: "Network activity", count: 24, gen: (r) => `${ip(r)}|${[443, 8080, 7080, 8443][Math.floor(r() * 4)]}` },
+        { type: "url", category: "Payload delivery", count: 30, gen: (r) => `https://${domain(r)}/wp-content/${hex(r, 8)}/` },
+        { type: "sha256", category: "Payload delivery", count: 28, gen: (r) => hex(r, 64) },
+        { type: "filename|md5", category: "Payload delivery", count: 12, gen: (r) => `invoice_${Math.floor(r() * 9e3 + 1e3)}.xlsm|${hex(r, 32)}` }
+      ]
+    },
+    {
+      info: "Phishing kit targeting Microsoft 365 users (AiTM)",
+      org: "CERT-EU",
+      tags: ["tlp:amber", "phishing:aitm", T.phishLink, T.validAccts, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 3,
+      lastSeenDays: 1,
+      ids: 1,
+      attrs: [
+        { type: "url", category: "Network activity", count: 26, gen: (r) => `https://${domain(r)}/common/oauth2/${hex(r, 10)}` },
+        { type: "domain|ip", category: "Network activity", count: 14, gen: (r) => `${domain(r)}|${ip(r)}` },
+        { type: "email-src", category: "Payload delivery", count: 18, gen: (r) => `${WORDS[Math.floor(r() * WORDS.length)]}.${hex(r, 4)}@${domain(r)}` }
+      ]
+    },
+    {
+      info: "LockBit 3.0 affiliate toolkit: hashes and staging domains",
+      org: "CIRCL",
+      tags: ["tlp:amber", "ransomware:lockbit", 'misp-galaxy:ransomware="LockBit"', T.encrypt, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 6,
+      lastSeenDays: 3,
+      ids: 1,
+      attrs: [
+        { type: "sha256", category: "Payload delivery", count: 36, gen: (r) => hex(r, 64) },
+        { type: "sha1", category: "Payload delivery", count: 14, gen: (r) => hex(r, 40) },
+        { type: "domain", category: "Network activity", count: 12, gen: (r) => domain(r) }
+      ],
+      extra: [{ type: "md5", category: "Payload delivery", value: "d41d8cd98f00b204e9800998ecf8427e" }]
+    },
+    {
+      info: "Mirai variant botnet: telnet/SSH brute-force sources",
+      org: "Shadowserver",
+      tags: ["tlp:green", "malware:mirai", 'misp-galaxy:malpedia="Mirai"', T.bruteforce, T.dos, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 0.3,
+      ids: 1,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 120, gen: (r) => ip(r) }],
+      extra: OBSERVED_SCANNERS.slice(10, 14).map((v) => ({ type: "ip-src", category: "Network activity", value: v }))
+    },
+    {
+      info: "APT29 cloud credential theft infrastructure (restricted)",
+      org: "Partner CERT",
+      tags: ["tlp:red", 'misp-galaxy:threat-actor="APT29"', T.validAccts, T.web, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 5,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 12, gen: (r) => ip(r) },
+        { type: "domain", category: "Network activity", count: 10, gen: (r) => domain(r) }
+      ]
+    },
+    {
+      info: "QakBot takedown leftovers (2024 campaign, historic)",
+      org: "CIRCL",
+      tags: ["tlp:green", "malware:qakbot", 'misp-galaxy:malpedia="QakBot"', T.web],
+      published: true,
+      ageDays: 420,
+      lastSeenDays: 400,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 40, gen: (r) => ip(r) },
+        { type: "url", category: "Network activity", count: 20, gen: (r) => `http://${domain(r)}/${hex(r, 6)}.php` }
+      ]
+    },
+    {
+      info: "Analyst draft: suspicious OAuth consent apps (unpublished)",
+      org: "Internal SOC",
+      tags: ["tlp:amber", 'workflow:state="draft"'],
+      published: false,
+      ageDays: 0.2,
+      lastSeenDays: 0.1,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 8, gen: (r) => domain(r) }]
+    }
+  ];
+}
+var cache = null;
+function demoCorpus(now) {
+  const day = Math.floor(now / 864e5);
+  if (cache && cache.day === day)
+    return cache;
+  const DAY = 864e5;
+  const attrs = [];
+  const events = [];
+  const all = specs();
+  all.push({
+    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
+    org: "Shadowserver",
+    tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
+    published: true,
+    ageDays: 0.1,
+    lastSeenDays: 0.05,
+    ids: 1,
+    attrs: [{ type: "ip-src", category: "Network activity", count: 30, gen: (r) => ip(r) }]
+  });
+  all.forEach((s, ei) => {
+    const isDaily = ei === all.length - 1;
+    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
+    const evUuid = uuidFrom(rnd);
+    const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
+    const lastSeen = now - s.lastSeenDays * DAY;
+    const firstSeen = now - (s.ageDays + 10) * DAY;
+    const ev = { uuid: evUuid, info: s.info, published: s.published, publish_timestamp: publishTs, Orgc: { name: s.org } };
+    const before = attrs.length;
+    const push = (type, category, value, toIds, extraTags = []) => {
+      const ar = mulberry32(Math.floor(rnd() * 1e9));
+      attrs.push({
+        uuid: uuidFrom(ar),
+        type,
+        category,
+        value,
+        to_ids: toIds,
+        timestamp: String(Math.floor((lastSeen - ar() * DAY * 0.5) / 1e3)),
+        first_seen: new Date(firstSeen + ar() * DAY * 3).toISOString(),
+        last_seen: new Date(lastSeen - ar() * DAY * 0.4).toISOString(),
+        Event: ev,
+        Tag: [...s.tags, ...extraTags].map((name) => ({ name }))
+      });
+    };
+    for (const a of s.attrs)
+      for (let i = 0; i < a.count; i++)
+        push(a.type, a.category, a.gen(rnd, i), rnd() < s.ids);
+    for (const x of s.extra ?? [])
+      push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
+    events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
+  });
+  cache = { day, attrs, events };
+  return cache;
+}
+function asList(v) {
+  if (v === void 0 || v === null)
+    return [];
+  return Array.isArray(v) ? v.map(String) : [String(v)];
+}
+function demoRestSearch(body, now) {
+  const { attrs } = demoCorpus(now);
+  const types = new Set(asList(body.type));
+  const tags = body.tags ?? {};
+  const or = (tags.OR ?? []).map((t) => t.toLowerCase());
+  const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
+  const pubCut = Number(body.publish_timestamp ?? 0);
+  let rows = attrs.filter((a) => {
+    if (types.size && !types.has(a.type))
+      return false;
+    if (body.published === true && !a.Event?.published)
+      return false;
+    if (body.to_ids === true && !a.to_ids)
+      return false;
+    if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
+    if (or.length && !or.some((t) => tn.includes(t)))
+      return false;
+    if (not.length && not.some((t) => tn.includes(t)))
+      return false;
+    return true;
+  });
+  if (body.includeWarninglistHits) {
+    rows = rows.map((a) => {
+      for (const p of explode(a.type, a.value)) {
+        const wl = warninglistHit(p.bucket, p.indicator);
+        if (wl)
+          return { ...a, warnings: [{ warninglist_name: wl }] };
+      }
+      return a;
+    });
+  }
+  const limit = Number(body.limit ?? 0);
+  const page = Number(body.page ?? 1);
+  if (limit > 0)
+    rows = rows.slice((page - 1) * limit, page * limit);
+  return { response: { Attribute: rows } };
+}
+function demoVersion() {
+  return { version: "2.5.x (Demo MISP)", pymisp_recommended_version: "2.5.x", perm_sync: false, demo: true };
+}
+
+// backend/misp.ts
+var HEADERS = { accept: "application/json", "content-type": "application/json" };
+var MispError = class extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+};
+function explain(status, body) {
+  if (status === 403)
+    return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
+  if (status === 404)
+    return "MISP route not found (404). Check the base URL.";
+  if (status === 405)
+    return `MISP rejected the request (405): ${body.slice(0, 200)}`;
+  if (status === 429)
+    return "MISP rate limit reached (429). The next run will retry.";
+  if (status === 0)
+    return "Could not reach MISP. Is the host authorized in App Settings > External API Access, and is it reachable from Cribl.Cloud?";
+  return `MISP returned ${status}: ${body.slice(0, 200)}`;
+}
+async function mispFetch(src, path, init = {}) {
+  if (!src.url)
+    throw new MispError("Source has no URL", 400);
+  let res;
+  try {
+    res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
+  } catch (err) {
+    throw new MispError(`${explain(0, "")} (${err instanceof Error ? err.message : String(err)})`, 0);
+  }
+  const text = await res.text();
+  if (!res.ok)
+    throw new MispError(explain(res.status, text), res.status);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new MispError("MISP returned non-JSON. Is the URL the MISP base URL?", res.status);
+  }
+}
+async function getVersion(src) {
+  if (src.kind === "demo")
+    return demoVersion();
+  return await mispFetch(src, "/servers/getVersion");
+}
+async function searchAttributes(src, body, now) {
+  const data = src.kind === "demo" ? demoRestSearch(body, now) : await mispFetch(src, "/attributes/restSearch", { method: "POST", body: JSON.stringify(body) });
+  const r = data?.response;
+  if (Array.isArray(r))
+    return r;
+  return r?.Attribute ?? [];
+}
+
+// shared/kvlimits.ts
+var KV_MAX_VALUE = 100 * 1024;
+var KV_SAFE_VALUE = 90 * 1024;
+var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
+
+// backend/platform.ts
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+// shared/demoTaxii.ts
+var TLP2 = {
+  clear: "marking-definition--94868c89-83c2-464b-929b-a1a8aa3c8487",
+  white: "marking-definition--94868c89-83c2-464b-929b-a1a8aa3c8487",
+  green: "marking-definition--bab4a63c-aed9-4cf5-a766-dfca5abac2bb",
+  amber: "marking-definition--55d920b0-5e8b-4f79-9ee9-91f868d9b421",
+  "amber+strict": "marking-definition--939a9414-2ddd-4d32-a0cd-375ea402b003",
+  red: "marking-definition--e828b379-4e03-4974-9ac4-e53a884c97c1"
+};
+var DEMO_TAXII_COLLECTION = { id: "6f2b7e8c-6c1d-5b0e-9a63-4c1b2d3e4f50", title: "Demo ISAC indicators", can_read: true, can_write: true };
+function esc(v) {
+  return v.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+function patternFor(type, value) {
+  const v = esc(value);
+  switch (type) {
+    case "ip-src":
+    case "ip-dst":
+      return value.includes(":") ? `[ipv6-addr:value = '${v}']` : `[ipv4-addr:value = '${v}']`;
+    case "ip-dst|port": {
+      const [ip2, port] = value.split("|");
+      return `[network-traffic:dst_ref.type = 'ipv4-addr' AND network-traffic:dst_ref.value = '${esc(ip2)}' AND network-traffic:dst_port = ${Number(port) || 443}]`;
+    }
+    case "domain":
+    case "hostname":
+      return `[domain-name:value = '${v}']`;
+    case "domain|ip": {
+      const [d, ip2] = value.split("|");
+      return `[domain-name:value = '${esc(d)}' AND domain-name:resolves_to_refs[*].value = '${esc(ip2)}']`;
+    }
+    case "url":
+      return `[url:value = '${v}']`;
+    case "md5":
+      return `[file:hashes.MD5 = '${v}']`;
+    case "sha1":
+      return `[file:hashes.'SHA-1' = '${v}']`;
+    case "sha256":
+      return `[file:hashes.'SHA-256' = '${v}']`;
+    case "filename|sha256": {
+      const [name, h] = value.split("|");
+      return `[file:name = '${esc(name)}' AND file:hashes.'SHA-256' = '${esc(h)}']`;
+    }
+    case "email-src":
+    case "email":
+      return `[email-message:from_ref.value = '${v}']`;
+    default:
+      return void 0;
+  }
+}
+function sco(type, value) {
+  if (type.startsWith("ip"))
+    return { type: value.includes(":") ? "ipv6-addr" : "ipv4-addr", spec_version: "2.1", id: `${value.includes(":") ? "ipv6-addr" : "ipv4-addr"}--${uuidv5(value)}`, value };
+  if (type === "domain" || type === "hostname")
+    return { type: "domain-name", spec_version: "2.1", id: `domain-name--${uuidv5(value)}`, value };
+  if (type === "url")
+    return { type: "url", spec_version: "2.1", id: `url--${uuidv5(value)}`, value };
+  return void 0;
+}
+var cache2 = null;
+function demoStixObjects(now) {
+  const day = Math.floor(now / 864e5);
+  if (cache2 && cache2.day === day)
+    return cache2.objects;
+  const { attrs } = demoCorpus(now);
+  const objects = [];
+  const identities = /* @__PURE__ */ new Map();
+  const reports = /* @__PURE__ */ new Map();
+  const attackPatterns = /* @__PURE__ */ new Map();
+  const created = (iso) => iso ?? new Date(now - 864e5).toISOString();
+  const identityFor = (org) => {
+    let id = identities.get(org);
+    if (!id) {
+      id = `identity--${uuidv5(`org|${org}`)}`;
+      identities.set(org, id);
+      objects.push({ type: "identity", spec_version: "2.1", id, created: "2024-01-01T00:00:00.000Z", modified: "2024-01-01T00:00:00.000Z", name: org, identity_class: "organization", _added: now - 30 * 864e5 });
+    }
+    return id;
+  };
+  const attackFor = (tag) => {
+    const m = /mitre-attack-pattern="(.+) - (T\d{4}(?:\.\d{3})?)"/.exec(tag);
+    if (!m)
+      return void 0;
+    let id = attackPatterns.get(m[2]);
+    if (!id) {
+      id = `attack-pattern--${uuidv5(`attack|${m[2]}`)}`;
+      attackPatterns.set(m[2], id);
+      objects.push({
+        type: "attack-pattern",
+        spec_version: "2.1",
+        id,
+        created: "2024-01-01T00:00:00.000Z",
+        modified: "2024-01-01T00:00:00.000Z",
+        name: m[1],
+        external_references: [{ source_name: "mitre-attack", external_id: m[2], url: `https://attack.mitre.org/techniques/${m[2].replace(".", "/")}/` }],
+        _added: now - 30 * 864e5
+      });
+    }
+    return id;
+  };
+  for (const a of attrs) {
+    const ev = a.Event;
+    if (!ev?.uuid || !ev.published)
+      continue;
+    const tags = (a.Tag ?? []).map((t) => t.name);
+    const tlp = /^tlp:(.+)$/i.exec(tags.find((t) => /^tlp:/i.test(t)) ?? "tlp:green")?.[1]?.toLowerCase() ?? "green";
+    const org = ev.Orgc?.name ?? "Demo ISAC";
+    const createdBy = identityFor(org);
+    const pubIso = new Date(Number(ev.publish_timestamp ?? 0) * 1e3).toISOString();
+    let rep = reports.get(ev.uuid);
+    if (!rep) {
+      const conf = tags.some((t) => /confidence-in-analytic-judgment="high"/.test(t)) ? 85 : tags.some((t) => /="moderate"/.test(t)) ? 60 : void 0;
+      rep = {
+        obj: {
+          type: "report",
+          spec_version: "2.1",
+          id: `report--${ev.uuid}`,
+          created: pubIso,
+          modified: pubIso,
+          published: pubIso,
+          name: ev.info ?? "Demo report",
+          report_types: ["threat-report"],
+          created_by_ref: createdBy,
+          object_marking_refs: [TLP2[tlp] ?? TLP2.green],
+          labels: tags.filter((t) => !/^tlp:|^misp-galaxy:|estimative-language/.test(t)),
+          ...conf !== void 0 ? { confidence: conf } : {},
+          _added: Date.parse(pubIso)
+        },
+        refs: []
+      };
+      for (const t of tags) {
+        const ap = attackFor(t);
+        if (ap)
+          rep.refs.push(ap);
+      }
+      reports.set(ev.uuid, rep);
+    }
+    const lastSeen = created(typeof a.last_seen === "string" ? a.last_seen : void 0);
+    const firstSeen = created(typeof a.first_seen === "string" ? a.first_seen : void 0);
+    const modified = lastSeen > firstSeen ? lastSeen : firstSeen;
+    if (a.to_ids === true || a.to_ids === "1") {
+      const pattern = patternFor(a.type, a.value);
+      if (!pattern)
+        continue;
+      const id = `indicator--${a.uuid}`;
+      objects.push({
+        type: "indicator",
+        spec_version: "2.1",
+        id,
+        created: firstSeen,
+        modified,
+        created_by_ref: createdBy,
+        name: `${a.type}: ${a.value}`.slice(0, 200),
+        indicator_types: ["malicious-activity"],
+        pattern,
+        pattern_type: "stix",
+        pattern_version: "2.1",
+        valid_from: firstSeen,
+        object_marking_refs: [TLP2[tlp] ?? TLP2.green],
+        labels: [`misp:type="${a.type}"`, `misp:category="${a.category ?? "Network activity"}"`, 'misp:to_ids="True"'],
+        _added: Date.parse(modified)
+      });
+      rep.refs.push(id);
+    } else {
+      const s = sco(a.type, a.value);
+      if (!s)
+        continue;
+      const od = `observed-data--${a.uuid}`;
+      objects.push({ ...s, _added: Date.parse(modified) });
+      objects.push({
+        type: "observed-data",
+        spec_version: "2.1",
+        id: od,
+        created: firstSeen,
+        modified,
+        created_by_ref: createdBy,
+        first_observed: firstSeen,
+        last_observed: lastSeen,
+        number_observed: 1,
+        object_refs: [s.id],
+        object_marking_refs: [TLP2[tlp] ?? TLP2.green],
+        _added: Date.parse(modified)
+      });
+      rep.refs.push(od);
+    }
+  }
+  const isac = identityFor("Demo ISAC");
+  const t0 = new Date(now - 2 * 864e5).toISOString();
+  const special = [
+    { type: "indicator", spec_version: "2.1", id: `indicator--${uuidv5("demo|cidr")}`, created: t0, modified: t0, created_by_ref: isac, name: "Bulletproof hosting range", pattern: "[ipv4-addr:value = '198.51.100.0/24']", pattern_type: "stix", valid_from: t0, confidence: 70, object_marking_refs: [TLP2.green], _added: now - 2 * 864e5 },
+    {
+      type: "indicator",
+      spec_version: "2.1",
+      id: `indicator--${uuidv5("demo|sequence")}`,
+      created: t0,
+      modified: t0,
+      created_by_ref: isac,
+      name: "Credential spray then download",
+      pattern: "([network-traffic:dst_port = 22] REPEATS 50 TIMES) FOLLOWEDBY [url:value LIKE '%/payload.sh'] WITHIN 600 SECONDS",
+      pattern_type: "stix",
+      valid_from: t0,
+      confidence: 60,
+      object_marking_refs: [TLP2.green],
+      _added: now - 2 * 864e5
+    },
+    { type: "indicator", spec_version: "2.1", id: `indicator--${uuidv5("demo|sigma")}`, created: t0, modified: t0, created_by_ref: isac, name: "Suspicious PowerShell download cradle", pattern: "title: PowerShell download cradle\ndetection: ...", pattern_type: "sigma", valid_from: t0, object_marking_refs: [TLP2.green], _added: now - 2 * 864e5 },
+    { type: "indicator", spec_version: "2.1", id: `indicator--${uuidv5("demo|revoked")}`, created: t0, modified: t0, created_by_ref: isac, name: "Withdrawn: shared CDN address", pattern: "[ipv4-addr:value = '203.0.113.77']", pattern_type: "stix", valid_from: t0, revoked: true, object_marking_refs: [TLP2.green], _added: now - 864e5 },
+    {
+      type: "indicator",
+      spec_version: "2.1",
+      id: `indicator--${uuidv5("demo|expired")}`,
+      created: new Date(now - 40 * 864e5).toISOString(),
+      modified: new Date(now - 40 * 864e5).toISOString(),
+      created_by_ref: isac,
+      name: "Phishing kit host (campaign over)",
+      pattern: "[domain-name:value = 'invoice-portal-update.top']",
+      pattern_type: "stix",
+      valid_from: new Date(now - 40 * 864e5).toISOString(),
+      valid_until: new Date(now - 10 * 864e5).toISOString(),
+      confidence: 80,
+      object_marking_refs: [TLP2.amber],
+      _added: now - 40 * 864e5
+    },
+    {
+      type: "indicator",
+      spec_version: "2.1",
+      id: `indicator--${uuidv5("demo|registry")}`,
+      created: t0,
+      modified: t0,
+      created_by_ref: isac,
+      name: "Persistence run key",
+      pattern: "[windows-registry-key:key = 'HKEY_CURRENT_USER\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\\\\updater']",
+      pattern_type: "stix",
+      valid_from: t0,
+      object_marking_refs: [TLP2.green],
+      _added: now - 2 * 864e5
+    }
+  ];
+  objects.push(...special);
+  for (const { obj, refs } of reports.values()) {
+    objects.push({ ...obj, object_refs: refs });
+    for (const r of refs) {
+      if (!r.startsWith("indicator--"))
+        continue;
+      const ap = refs.find((x) => x.startsWith("attack-pattern--"));
+      if (ap)
+        objects.push({ type: "relationship", spec_version: "2.1", id: `relationship--${uuidv5(`${r}|${ap}`)}`, created: obj.created, modified: obj.modified, relationship_type: "indicates", source_ref: r, target_ref: ap, _added: obj._added });
+    }
+  }
+  objects.sort((a, b) => Number(a._added) - Number(b._added));
+  cache2 = { day, objects };
+  return objects;
+}
+function demoTaxiiPage(now, opts) {
+  const after = opts.addedAfter ? Date.parse(opts.addedAfter) : 0;
+  const rows = demoStixObjects(now).filter((o) => Number(o._added) > after);
+  const start = opts.next ? Number(opts.next) || 0 : 0;
+  const slice = rows.slice(start, start + opts.limit).map(({ _added: _a, ...o }) => o);
+  const more = start + opts.limit < rows.length;
+  return { more, ...more ? { next: String(start + opts.limit) } : {}, objects: slice };
+}
+
+// backend/taxii.ts
+var ACCEPT_21 = "application/taxii+json;version=2.1";
+var ACCEPT_20 = "application/vnd.oasis.taxii+json; version=2.0";
+var STIX_20 = "application/vnd.oasis.stix+json; version=2.0";
+var TaxiiError = class extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+};
+function explain2(status, body, what) {
+  if (status === 401 || status === 403)
+    return `${what} refused the request (${status}). Check the credentials and that this account can read the collection.`;
+  if (status === 404)
+    return `${what} returned 404. Check the URL (discovery URL such as https://host/taxii2/, or an API root).`;
+  if (status === 406)
+    return `${what} returned 406: it does not speak this TAXII version. Switch between TAXII 2.1 and 2.0.`;
+  if (status === 429)
+    return `${what} rate limit reached (429). The next run will retry.`;
+  if (status === 0)
+    return `Could not reach ${what.replace(/^The /, "the ")}. Is the host authorized in App Settings > External API Access, and reachable from Cribl.Cloud over HTTPS?`;
+  return `${what} returned ${status}: ${body.slice(0, 200)}`;
+}
+var slash = (u) => u.endsWith("/") ? u : `${u}/`;
+async function tfetch(url, init, what = "The TAXII server") {
+  let res;
+  const headers = { accept: init.accept, ...init.headers ?? {} };
+  try {
+    res = await fetch(url, { ...init, headers });
+  } catch (err) {
+    throw new TaxiiError(`${explain2(0, "", what)} (${err instanceof Error ? err.message : String(err)})`, 0);
+  }
+  const text = await res.text();
+  if (!res.ok && res.status !== 206)
+    throw new TaxiiError(explain2(res.status, text, what), res.status);
+  if (!text.trim())
+    return { data: {}, headers: res.headers, status: res.status };
+  try {
+    return { data: JSON.parse(text), headers: res.headers, status: res.status };
+  } catch {
+    throw new TaxiiError(`${what} returned something that is not JSON. Is the URL right?`, res.status);
+  }
+}
+function accept(src) {
+  return src.taxii?.version === "2.0" ? ACCEPT_20 : ACCEPT_21;
+}
+async function discover(src) {
+  const version = src.taxii?.version ?? "2.1";
+  if (src.kind === "demo-taxii") {
+    return { title: "Demo TAXII server", version: "2.1", apiRoots: ["demo://taxii/api1/"], collections: [{ apiRoot: "demo://taxii/api1/", id: DEMO_TAXII_COLLECTION.id, title: DEMO_TAXII_COLLECTION.title, canRead: true, canWrite: true }] };
+  }
+  if (!src.url)
+    throw new TaxiiError("The connection has no URL", 400);
+  const base = slash(src.url);
+  const first = await tfetch(base, { accept: accept(src) });
+  const d = first.data;
+  let roots;
+  if (Array.isArray(d.api_roots)) {
+    roots = d.api_roots.map((r) => slash(new URL(r, base).toString()));
+    const def = d.default ? slash(new URL(d.default, base).toString()) : void 0;
+    if (def)
+      roots = [def, ...roots.filter((r) => r !== def)];
+  } else
+    roots = [base];
+  const collections = [];
+  for (const root of roots.slice(0, 6)) {
+    try {
+      const c = await tfetch(`${root}collections/`, { accept: accept(src) });
+      for (const col of c.data.collections ?? []) {
+        collections.push({ apiRoot: root, id: String(col.id), title: String(col.title ?? col.id), description: typeof col.description === "string" ? col.description : void 0, canRead: col.can_read !== false, canWrite: col.can_write === true });
+      }
+    } catch (err) {
+      if (roots.length === 1)
+        throw err;
+    }
+  }
+  return { title: d.title, version, apiRoots: roots, collections };
+}
+var pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function fetchStixObjects(src, opts) {
+  const limit = Math.max(50, Math.min(src.taxii?.pageSize ?? 1e3, 5e3));
+  if (src.kind === "demo-taxii") {
+    const objects2 = [];
+    let next2;
+    let pages2 = 0;
+    do {
+      const page = demoTaxiiPage(opts.now, { addedAfter: opts.addedAfter, limit, next: next2 });
+      objects2.push(...page.objects);
+      next2 = page.more ? page.next : void 0;
+      pages2++;
+    } while (next2 && pages2 < opts.maxPages);
+    return { objects: objects2, pages: pages2, complete: !next2 };
+  }
+  if (!src.url)
+    throw new TaxiiError("The connection has no URL", 400);
+  if (src.kind === "stix-url") {
+    const r = await tfetch(src.url, { accept: "application/stix+json;version=2.1, application/json" }, "The STIX URL");
+    return { objects: objectsFromJson(r.data), pages: 1, complete: true };
+  }
+  const t = src.taxii;
+  if (!t?.apiRoot || !t.collectionId)
+    throw new TaxiiError("Choose a collection for this TAXII connection (Connections \u203A edit \u203A Discover collections).", 400);
+  const objectsUrl = `${slash(t.apiRoot)}collections/${encodeURIComponent(t.collectionId)}/objects/`;
+  const objects = [];
+  let pages = 0;
+  if (t.version === "2.0") {
+    let start = 0;
+    for (; pages < opts.maxPages; pages++) {
+      if (Date.now() > opts.deadline)
+        return { objects, pages, complete: false };
+      const q = opts.addedAfter ? `?added_after=${encodeURIComponent(opts.addedAfter)}` : "";
+      const r = await tfetch(`${objectsUrl}${q}`, { accept: STIX_20, headers: { range: `items ${start}-${start + limit - 1}` } });
+      const got = objectsFromJson(r.data);
+      objects.push(...got);
+      const cr = /items\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(r.headers.get("content-range") ?? "");
+      const total = cr && cr[3] !== "*" ? Number(cr[3]) : void 0;
+      start += got.length;
+      if (!got.length || got.length < limit || total !== void 0 && start >= total || r.status !== 206)
+        return { objects, pages: pages + 1, complete: true };
+      await pause(400);
+    }
+    return { objects, pages, complete: false };
+  }
+  let next;
+  let addedAfter = opts.addedAfter;
+  for (; pages < opts.maxPages; pages++) {
+    if (Date.now() > opts.deadline)
+      return { objects, pages, complete: false };
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (addedAfter)
+      params.set("added_after", addedAfter);
+    if (next)
+      params.set("next", next);
+    const r = await tfetch(`${objectsUrl}?${params.toString()}`, { accept: ACCEPT_21 });
+    const env = r.data;
+    objects.push(...env.objects ?? []);
+    if (!env.more)
+      return { objects, pages: pages + 1, complete: true };
+    if (env.next)
+      next = env.next;
+    else {
+      const last = r.headers.get("x-taxii-date-added-last");
+      if (!last || last === addedAfter)
+        return { objects, pages: pages + 1, complete: true };
+      addedAfter = last;
+      next = void 0;
+    }
+    await pause(300);
+  }
+  return { objects, pages, complete: false };
+}
+
+// backend/test-source.ts
+async function onRequest(request) {
+  const { source } = await request.json().catch(() => ({}));
+  if (!source)
+    return json({ ok: false, message: "source is required" }, 400);
+  const t0 = Date.now();
+  try {
+    if (isStixSource(source)) {
+      const now = Date.now();
+      let collections;
+      let title;
+      if (source.kind !== "stix-url") {
+        const d = await discover(source);
+        collections = d.collections;
+        title = d.title;
+        const hasCollection = source.kind === "demo-taxii" || source.taxii?.collectionId && d.collections.some((c) => c.id === source.taxii?.collectionId);
+        if (!hasCollection) {
+          return json({
+            ok: d.collections.length > 0,
+            needsCollection: true,
+            version: `TAXII ${d.version}${title ? ` \xB7 ${title}` : ""}`,
+            collections,
+            message: d.collections.length ? `Found ${d.collections.length} collection(s). Choose one to read from.` : "The server answered but lists no collections this account can see.",
+            ms: Date.now() - t0
+          });
+        }
+      }
+      const r = await fetchStixObjects(source.kind === "demo-taxii" ? source : { ...source, taxii: { ...source.taxii ?? { version: "2.1", auth: "none" }, pageSize: 200 } }, { maxPages: 1, deadline: now + 2e4, now });
+      const { stats } = stixToAttributes(r.objects, now);
+      return json({
+        ok: true,
+        version: source.kind === "stix-url" ? "STIX bundle" : `TAXII ${source.taxii?.version ?? "2.1"}${title ? ` \xB7 ${title}` : ""}`,
+        collections,
+        sampleCount: stats.objects,
+        stix: stats,
+        message: `Read ${stats.objects} object(s) from the first page: ${stats.indicators} indicator(s), ${stats.observables} observable(s), ${stats.rows} lookup row(s), ${stats.unsupported} pattern(s) a lookup cannot express.`,
+        ms: Date.now() - t0
+      });
+    }
+    const v = await getVersion(source);
+    const sample = await searchAttributes(source, { returnFormat: "json", limit: 1, page: 1, to_ids: true, published: true }, Date.now());
+    return json({ ok: true, version: v.version, sampleOk: true, sampleCount: sample.length, ms: Date.now() - t0 });
+  } catch (err) {
+    return json({ ok: false, message: err instanceof Error ? err.message : String(err), ms: Date.now() - t0 });
+  }
+}
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  onRequest
+});
+//# sourceMappingURL=test-source.js.map

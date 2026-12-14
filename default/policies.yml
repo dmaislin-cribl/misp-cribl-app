@@ -1,0 +1,44 @@
+# Every Cribl API path the app (UI + backend) calls. Strict mode is off: the app may also use the
+# signed-in user's own permissions (used only to check whether Cribl Detect is installed via /apps,
+# which the platform does not allow in policies).
+# Path syntax: `*` matches one path segment; a trailing `*` matches the rest. (`:gid` is NOT a
+# wildcard: the platform matches it literally, which made every lookup write a 403.)
+policies:
+  # Product detection: groups/fleets/search
+  - object: '/master/groups'
+    actions: ['GET']
+  # List results are re-checked per item (/master/groups/<id>), so the collection needs /* too.
+  - object: '/master/groups/*'
+    actions: ['GET']
+
+  # Lookups in any group: Search (default_search), Stream Worker Groups, Edge Fleets
+  - object: '/m/*/system/lookups'
+    actions: ['GET', 'PUT', 'POST']
+  - object: '/m/*/system/lookups/*'
+    actions: ['GET', 'PATCH']
+
+  # Stream/Edge only: commit the app's own lookup files and deploy that commit
+  - object: '/version/commit'
+    actions: ['POST']
+  - object: '/master/groups/*/deploy'
+    actions: ['PATCH']
+
+  # Hunts: datasets list, search jobs, scheduled saved searches, notification targets (read)
+  - object: '/m/default_search/search/datasets'
+    actions: ['GET']
+  - object: '/m/default_search/search/datasets/*'
+    actions: ['GET']
+  - object: '/m/default_search/search/jobs'
+    actions: ['GET', 'POST']
+  - object: '/m/default_search/search/jobs/*'
+    actions: ['GET', 'PATCH']
+  - object: '/m/default_search/search/saved'
+    actions: ['GET', 'POST']
+  - object: '/m/default_search/search/saved/*'
+    actions: ['GET', 'PATCH']
+  - object: '/m/default_search/notifications'
+    actions: ['GET', 'POST']
+  - object: '/m/default_search/notifications/*'
+    actions: ['GET', 'PATCH']
+  - object: '/notification-targets'
+    actions: ['GET']

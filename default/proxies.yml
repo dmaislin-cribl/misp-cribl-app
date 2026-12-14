@@ -1,0 +1,23 @@
+# MISP hosts are customer-specific, so none are packaged here. An admin authorizes the MISP host in
+# App Settings > External API Access; the app's Connect wizard generates the exact entry, e.g.:
+#
+#   { "id": "misp.example.org",
+#     "timeout": 60000,
+#     "rejectUnauthorized": true,
+#     "paths": { "allowlist": ["/servers/getVersion", "/attributes/restSearch", "/sightings/add/"] },
+#     "headers": { "inject": { "Authorization": "kv.misp_key_<sourceId>" },
+#                  "allowlist": ["accept", "content-type"] } }
+#
+# MISP expects the raw API key in Authorization (no "Bearer " prefix). The key is stored in the app's
+# encrypted KV and is never readable by the browser.
+#
+# TAXII servers and STIX bundle URLs are authorized the same way. Connections generates the entry,
+# allowing only the discovery and API root paths and injecting the stored credentials (the full header
+# value, e.g. "Basic …" or "Bearer …"), for example:
+#
+#   { "id": "taxii.example.org",
+#     "timeout": 60000,
+#     "rejectUnauthorized": true,
+#     "paths": { "allowlist": ["/taxii2", "/api1"] },
+#     "headers": { "inject": { "Authorization": "kv.misp_key_<sourceId>" },
+#                  "allowlist": ["accept", "content-type", "range"] } }

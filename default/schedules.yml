@@ -1,0 +1,12 @@
+# The scheduler tick runs every 15 minutes and starts each sync profile whose own cadence
+# (hourly, every 4 hours, daily at HH:00 UTC; set in the app) is due. The nightly reconcile
+# rebuilds every scheduled profile from scratch so expired or withdrawn indicators always leave
+# the lookups, even if MISP sent no tombstone.
+sync-tick:
+  endpoint: sync
+  cronSchedule: '*/15 * * * *'
+  bodyExpression: '{ scheduleId, scheduledFor }'
+nightly-reconcile:
+  endpoint: sync
+  cronSchedule: '20 2 * * *'
+  bodyExpression: '{ scheduleId, scheduledFor }'

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+- Each new feed gets its own lookup prefix (misp_2, taxii, stix), and guided setup blocks a prefix another feed already uses, so adding a second feed no longer overwrites the first feed's lookups.
+- Guided setup shows whether you are editing an existing feed or adding another, with a **Set up another feed** button.
+
 ## 1.1.1
 - **STIX and TAXII**: connect a TAXII 2.1/2.0 server or a STIX bundle URL, or try the built-in Demo TAXII feed. STIX patterns become lookup rows; anything a lookup can't express is held back with a reason.
 - **STIX Lab**: paste or open a STIX bundle and see what it would publish under any profile.
