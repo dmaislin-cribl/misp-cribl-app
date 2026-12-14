@@ -10,18 +10,19 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
 
 * Primary purpose: bring MISP indicators to every place Cribl can use them, curated and always current.
 * Key capabilities:
-  * Guided setup that detects your Cribl products, connects a source (MISP, a TAXII collection, a STIX bundle URL, or a built-in Demo MISP or Demo TAXII feed), previews curation and launches the first sync.
+  * Guided setup that detects your Cribl products, connects a source (MISP, a TAXII collection, a STIX bundle URL, or the built-in Demo MISP, Demo TAXII feed or Demo STIX bundle), previews curation and launches the first sync.
+  * Several feeds at once: set up MISP, TAXII and STIX sources in one pass. Each becomes its own feed with its own lookups (`misp_*`, `taxii_*`, `stix_*`), schedule and history.
   * STIX and TAXII: TAXII 2.1 and 2.0 clients with discovery, collection choice, paging and sign-in (Basic, token or API-key header); a STIX 2.0/2.1 pattern parser that turns indicators into lookup rows and holds back what a lookup cannot express, with the reason; reports, ATT&CK relationships, TLP 1.0/2.0 markings, confidence, valid_until and revocation honoured.
   * STIX out: export the curated set as a STIX 2.1 bundle with stable ids, share it to a writable TAXII collection on every sync, and send hunt sightings to TAXII as STIX sighting objects.
   * STIX Lab: paste or open a bundle and see exactly what it would publish, before connecting a feed.
   * Explainable curation: published events and detection attributes only, warninglists, TLP ceilings, confidence scores and per-type indicator lifetimes. Every held-back indicator has a visible reason.
   * Scheduled, reconciled sync: per-profile schedules (hourly, every 4 hours, daily) plus a nightly full rebuild, so expired or withdrawn indicators disappear everywhere.
   * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets (commit and deploy of the app's own lookup files only), with separate TLP ceilings per target.
-  * Threat Pulse overview: live indicators, changes per run, noise held back, freshness, top events, tags, ATT&CK techniques, TLP and confidence mix, and product coverage.
+  * Threat Pulse overview: live indicators, changes per run, noise held back, freshness, top events, tags, ATT&CK techniques, TLP and confidence mix, and product coverage. With several feeds, All feeds counts each indicator once, lists every feed with its status, and shows how many indicators more than one source reports.
   * Indicator explorer with filters and full MISP context.
   * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP.
   * Pipeline Kit: generated Stream and Edge pipeline and route JSON that flags MISP hits in flight.
-  * Built-in learning: an introduction wizard on first launch, Help on every page, twelve hands-on tutorials with saved progress, and full in-app documentation.
+  * Built-in learning: an introduction wizard on first launch, Help on every page, thirteen hands-on tutorials with saved progress, and full in-app documentation.
 * Intended users:
   * Security engineers, detection engineers, threat-intel analysts and Cribl platform owners.
 * Works with:
@@ -33,40 +34,80 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
 * You receive STIX/TAXII feeds (an ISAC, CISA AIS, OpenCTI, a commercial TIP, MISP behind TAXII) and want them curated into the same lookups.
 * You have Cribl Search and want to know whether any MISP indicator appeared in your data, on a schedule, with alerts.
 * You have Cribl Stream or Edge and want events that match MISP indicators flagged and kept, even when other routes sample or drop.
-* You want to show the value of MISP intel to a customer quickly with the built-in Demo MISP.
+* You want to show the value of MISP and STIX/TAXII intel to a customer quickly with the built-in demo feeds, side by side.
 
 ## Before You Install
 
 * Required Cribl product or deployment type: Cribl.Cloud with the App Platform on an Enterprise plan (backend functions and outbound access).
 * Required permissions or roles: an admin installs and shares the app. Strict mode is off: the app calls the Cribl API paths listed below, plus `GET /api/v1/apps` with the signed-in user's own permissions to check whether Cribl Detect is installed.
-* Required external systems or APIs: a MISP instance reachable from Cribl.Cloud over HTTPS. Not needed for the Demo MISP.
-* Required configuration values: MISP base URL and an API key for a MISP user with read access (and sightings permission if you send sightings).
+* Required external systems or APIs: none for the demo feeds. For real intel, a MISP instance, TAXII server or STIX bundle URL reachable from Cribl.Cloud over HTTPS.
+* Required configuration values: for MISP, the base URL and an API key for a user with read access (and sightings permission if you send sightings). For TAXII, the discovery URL or API root and the sign-in the server needs.
 * Known limits or prerequisites: private IP addresses are blocked for outbound calls. The IOC explorer shows up to 30,000 indicators per profile; lookups hold the full set.
 
 ## Installation
 
-### Install From Marketplace or URL
-1. Go to Apps in your Cribl environment.
-2. Choose the Marketplace or import from URL option.
-3. Install MISP Intel Bridge and share it with the people who will use it.
+An admin installs the app once and shares it with the people who use it. Every method below installs the same app.
 
-### If The App Is Not Yet In The Cribl Marketplace
-1. Get the `.tgz` app package for the version you want.
-2. In Cribl, go to Apps and choose import from file.
-3. Upload the `.tgz` file, review the requested permissions and complete installation.
+| Method | Use it when | Where it comes from |
+|---|---|---|
+| Import from Git | You want the latest release with nothing to download | The app repository `https://github.com/dmaislin-cribl/misp-cribl-app` |
+| Upload a release file | You need a specific version or an offline copy | A `.tgz` on that repository's Releases page |
+| Build from source | You changed the app or want to build it yourself | The source repository `dmaislin-cribl/misp-cribl` |
+| Live Preview | You are developing the app | Your machine, with `npm run dev` |
+
+The app repository holds only the ready-to-install app: its root is the unpacked app package (`package.json`, `default/`, `static/`), and each version is also attached to a release as a `.tgz`. The source code lives in the separate source repository. Both repositories are private, so anyone installing needs read access, or the app repository needs to be made public.
+
+### Option 1: Import From Git
+1. In Cribl, go to Apps and choose to add an app from Git.
+2. Enter `https://github.com/dmaislin-cribl/misp-cribl-app`. If Cribl asks for credentials, use an account or token that can read the repository.
+3. Review the requested permissions, complete the installation and share the app with its users.
+
+Import from Git installs whatever is on the repository's main branch, which is always the latest release. To install an older version, use Option 2.
+
+### Option 2: Upload A Release File
+1. Open the app repository's Releases page and download `misp-intel-bridge-<version>.tgz` from the release you want.
+2. Optionally check the file: `shasum -a 256 misp-intel-bridge-<version>.tgz` should match the SHA-256 in the release notes.
+3. In Cribl, go to Apps and import the `.tgz` file.
+4. Review the requested permissions, complete the installation and share the app with its users.
+
+### Option 3: Build From Source
+Needs git and Node.js 20.19 or later (22 recommended).
+
+```bash
+git clone https://github.com/dmaislin-cribl/misp-cribl.git
+cd misp-cribl
+npm ci
+npm run package -- --version 1.2.0   # or plain `npm run package` to bump the patch version
+```
+
+The package is written to `build/misp-intel-bridge-<version>.tgz`. Import it as in Option 2.
+
+### Option 4: Live Preview (Development)
+From the source repository, run `npm install` and then `npm run dev`. Cribl loads the app from your machine without installing it, and reloads it when you change `config/` or `package.json`.
+
+### Upgrading
+Install the newer version with any method above. Feeds, connections, hunts, run history, tutorial progress and saved keys are kept in the app's KV store, and the lookups already published keep working. The next sync rebuilds them with the new version.
+
+### After Installing
+* Share the app with its users. The demo feeds work straight away.
+* For a real MISP, TAXII server or STIX bundle URL, an admin authorizes the host once under the app's Settings > External API Access. The Connections page generates the exact entry (see Configuration).
+* Strict mode is off for this app. If an admin turns it on, the Cribl Detect status shows as unknown; everything else keeps working.
+
+### Uninstalling
+Uninstalling removes the app's KV store: feeds, connections, saved keys, run history and tutorial progress. Lookups and scheduled saved searches the app created stay in Cribl until you remove them.
 
 ## Configuration
 
-Sources (MISP, TAXII, STIX bundle URLs and the demos) are managed on the Connections page; everything else is configured in Guided setup.
+Sources (MISP, TAXII, STIX bundle URLs and the demos) are managed on the Connections page; everything else is configured in Guided setup. Each feed (sync profile) reads one source; set up several feeds to combine sources.
 
 | Setting | Required | Description | Example | Scope |
 |---|---|---|---|---|
-| Source | Yes | Demo MISP, Demo TAXII feed, a MISP base URL, a TAXII discovery URL or API root, or a STIX bundle URL | `https://misp.example.org`, `https://taxii.example.org/taxii2/` | shared |
+| Source | Yes | Demo MISP, Demo TAXII feed, Demo STIX bundle, a MISP base URL, a TAXII discovery URL or API root, or a STIX bundle URL | `https://misp.example.org`, `https://taxii.example.org/taxii2/` | shared |
 | Credentials | For real sources | MISP API key; for TAXII and STIX URLs none, username and password, API token or a named API-key header. Stored in the app's encrypted KV; never readable by the browser | (secret) | shared |
 | TAXII collection | For TAXII | Chosen from the collections discovery lists; writable collections can receive sightings and shares | `Indicators` | shared |
 | Curation rules | Yes | Published only, to_ids only, warninglists, types, minimum confidence, highest TLP, tags, lifetimes | defaults are safe | per profile |
 | Targets | Yes | Search, Stream Worker Groups, Edge Fleets, an optional TAXII collection to share to, TLP ceilings | Search only | per profile |
-| Lookup prefix | Yes | Name prefix for lookups | `misp` → `misp_ip.csv`, `misp_all.csv` | per profile |
+| Lookup prefix | Yes | Name prefix for lookups, unique per feed. New feeds get `misp`, `taxii` or `stix` (with `_2`, `_3` if taken) | `misp` → `misp_ip.csv`, `misp_all.csv` | per profile |
 | Schedule | Yes | Hourly, every 4 hours, daily at an hour, or manual | Hourly | per profile |
 
 For a real MISP, an admin adds one entry under the app's Settings > External API Access. Connections (and the setup wizard) generate the exact entry: it allows only `/servers/getVersion`, `/attributes/restSearch` and `/sightings/add/`, and injects the stored key as the `Authorization` header.
@@ -86,6 +127,7 @@ For a TAXII server or STIX URL, Connections generates the entry the same way: it
 | --- | --- | --- | --- |
 | Take the introduction | Start here | 2 min | Nothing |
 | Run your first sync with Demo MISP | Start here | 5 min | Search |
+| Set up MISP, TAXII and STIX feeds at once | Core | 5 min | Search |
 | Explore and triage indicators | Core | 5 min | Search |
 | Hunt for MISP indicators in your data | Core | 10 min | Search |
 | Schedule a nightly sweep with an alert | Core | 5 min | Search |
@@ -102,7 +144,7 @@ Tutorials that need a product you do not have are still shown, marked with what 
 ### Typical Workflow
 1. Open the app and start the Guided setup.
 2. Review the products the app detected and turn on the ones that should receive intel.
-3. Choose Demo MISP or connect your MISP and test the connection. To add or edit a MISP source at any time, open Connections in the menu.
+3. Choose a source: Demo MISP, the Demo TAXII feed, the Demo STIX bundle, your MISP, or a TAXII or STIX feed. Under Also set up these feeds, add more sources to create several feeds in one pass (Add all demo feeds picks all three demos). To add or edit a source at any time, open Connections in the menu.
 4. Adjust curation rules and run the live preview.
 5. Pick targets and a schedule, review, and run the first sync.
 6. Open Hunts, run a sweep against your datasets, schedule it with a notification, and send sightings for real hits.
@@ -110,7 +152,7 @@ Tutorials that need a product you do not have are still shown, marked with what 
 ### First-Run Checklist
 * Take the introduction (it opens automatically the first time).
 * Run the Guided setup with the Demo MISP to see the full flow in a few minutes.
-* Check Threat Pulse after the first sync.
+* Check Threat Pulse after the first sync. With several feeds, All feeds shows them together.
 * Run a Scheduled sweep hunt over your main dataset.
 * Open Tutorials to see what to try next.
 
@@ -154,14 +196,14 @@ Every action that creates or replaces something (lookups, saved searches, notifi
 * TAXII objects (`POST <api-root>/collections/<id>/objects/`): optional sightings and sharing, only for writable collections you choose.
 * STIX bundle URL (`GET`): indicator retrieval.
 
-The Demo MISP and the Demo TAXII feed make no external calls.
+The Demo MISP, the Demo TAXII feed and the Demo STIX bundle make no external calls.
 
 ## Data And Storage
 
 * App KV store: sources, profiles, hunts, run history (last 60 runs), audit trail (last 300 entries), per-profile state and a bounded indicator snapshot for the explorer.
 * Per-user onboarding state in the app KV store: whether the introduction was seen and which tutorials are complete.
 * Encrypted KV: one credential per MISP, TAXII or STIX URL connection (the full header value the proxy injects).
-* Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only).
+* Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only), one set per feed.
 * Data is shared by everyone the app is shared with. Uninstalling removes the app's KV store; published lookups and scheduled saved searches stay until you remove them.
 
 ## Support
@@ -201,13 +243,20 @@ Check:
 ### A Sync Failed
 The previous lookups stay in place. Open Activity for the run log.
 
+### Import From Git Fails With "ENOENT ... package.json"
+The URL points at a repository whose root is not an app package, such as the source repository. Use the app repository `https://github.com/dmaislin-cribl/misp-cribl-app`, or upload the `.tgz` from its Releases page.
+
+### A Second Feed Replaced The First Feed's Lookups
+Two feeds used the same lookup prefix. This cannot happen with feeds created in version 1.1.2 or later. Give each feed its own prefix in Guided setup › Distribute & schedule, then sync both.
+
 ## Development
 
 ```bash
 npm install
 npm run dev      # Live Preview
 npm run build    # type-check, bundle UI and backend functions
-npm run package  # versioned .tgz
+npm run lint
+npm run package  # versioned .tgz in build/
 ```
 
 Main sources: `src/` (UI), `backend/` (sync, preview, test-source, sightings), `shared/` (types, curation, demo MISP, KQL and pipeline generators, used by both UI and backend).
@@ -217,14 +266,20 @@ Main sources: `src/` (UI), `backend/` (sync, preview, test-source, sightings), `
 ```text
 src/        UI: pages, components, API/KV/search clients
 backend/    backend functions bundled by apps build
-shared/     curation rules, STIX parser and export, demo MISP and demo TAXII, KQL and pipeline generators
+shared/     curation rules, STIX parser and export, demo MISP, TAXII and STIX feeds, KQL and pipeline generators
 config/     backend.yml, policies.yml, proxies.yml, schedules.yml
 README.md
 ```
 
 ## Versioning And Releases
 
-Semantic versioning. `npm run package` bumps the patch version.
+Semantic versioning. `npm run package` bumps the patch version; `-- --minor`, `-- --major` or `-- --version X.Y.Z` choose another.
+
+Releases are published to the app repository `dmaislin-cribl/misp-cribl-app`:
+1. Commit and push the source to `dmaislin-cribl/misp-cribl` and tag it `vX.Y.Z`.
+2. Run `npm run package`.
+3. In the app repository, delete `default/` and `static/`, unpack the package into the root (`tar -xzf build/misp-intel-bridge-X.Y.Z.tgz -C <app-repo>`), update `CHANGELOG.md`, commit, tag `vX.Y.Z` and push.
+4. Create a GitHub release `vX.Y.Z` in the app repository with the `.tgz` attached and its SHA-256 in the notes.
 
 ## License
 

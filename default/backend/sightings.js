@@ -314,8 +314,8 @@ async function onRequest(request) {
   const items = (body.items ?? []).slice(0, 200);
   let ok = 0;
   const errors = [];
-  if (src.kind === "stix-url")
-    return json({ error: "A STIX bundle URL is read-only; sightings cannot be sent back to it." }, 400);
+  if (src.kind === "stix-url" || src.kind === "demo-stix")
+    return json({ error: "A STIX bundle is read-only; sightings cannot be sent back to it." }, 400);
   if (src.kind === "taxii" || src.kind === "demo-taxii") {
     if (src.kind === "taxii" && !src.taxii?.canWrite)
       return json({ error: `The collection of ${src.name} is read-only for this account, so sightings cannot be written to it.` }, 400);

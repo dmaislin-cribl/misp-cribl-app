@@ -27,7 +27,7 @@ module.exports = __toCommonJS(preview_exports);
 var BUCKETS = ["ip", "domain", "url", "hash", "email"];
 var TLP_LEVELS = ["clear", "green", "amber", "amber+strict", "red"];
 function isStixSource(s) {
-  return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii";
+  return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii" || s.kind === "demo-stix";
 }
 function tlpRank(t) {
   const i = TLP_LEVELS.indexOf(t);
@@ -1661,6 +1661,11 @@ function demoTaxiiPage(now, opts) {
   const more = start + opts.limit < rows.length;
   return { more, ...more ? { next: String(start + opts.limit) } : {}, objects: slice };
 }
+function demoStixBundle(now) {
+  let n = 0;
+  const objects = demoStixObjects(now).filter((o) => o.type !== "indicator" || n++ % 3 !== 1).map(({ _added: _a, ...o }) => o);
+  return { type: "bundle", id: `bundle--${uuidv5(`demo-stix-${Math.floor(now / 864e5)}`)}`, objects };
+}
 
 // backend/taxii.ts
 var ACCEPT_21 = "application/taxii+json;version=2.1";
@@ -1719,6 +1724,8 @@ async function fetchStixObjects(src, opts) {
     } while (next2 && pages2 < opts.maxPages);
     return { objects: objects2, pages: pages2, complete: !next2 };
   }
+  if (src.kind === "demo-stix")
+    return { objects: demoStixBundle(opts.now).objects, pages: 1, complete: true };
   if (!src.url)
     throw new TaxiiError("The connection has no URL", 400);
   if (src.kind === "stix-url") {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+- **Several feeds at once:** in guided setup, "Also set up these feeds" adds more sources in the same pass (Add all demo feeds picks Demo MISP, Demo TAXII feed and Demo STIX bundle). Each source becomes its own feed with its own lookups.
+- **Threat Pulse › All feeds:** unique indicators across feeds, every feed side by side, overlap between feeds, and combined top events, tags and ATT&CK techniques.
+- **Demo STIX bundle:** a built-in STIX 2.1 bundle that overlaps the other demo feeds.
+- **Docs:** installing and upgrading (Import from Git, release file, build from source, Live Preview), several feeds at once, a new tutorial and updated help.
+
 ## 1.1.2
 - Each new feed gets its own lookup prefix (misp_2, taxii, stix), and guided setup blocks a prefix another feed already uses, so adding a second feed no longer overwrites the first feed's lookups.
 - Guided setup shows whether you are editing an existing feed or adding another, with a **Set up another feed** button.

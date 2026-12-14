@@ -662,7 +662,10 @@ function uuidv5(name, namespace = NAMESPACE) {
 
 // shared/types.ts
 function isStixSource(s) {
-  return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii";
+  return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii" || s.kind === "demo-stix";
+}
+function isStixBundle(s) {
+  return s.kind === "stix-url" || s.kind === "demo-stix";
 }
 
 // shared/normalize.ts
@@ -1444,6 +1447,11 @@ function demoTaxiiPage(now, opts) {
   const more = start + opts.limit < rows.length;
   return { more, ...more ? { next: String(start + opts.limit) } : {}, objects: slice };
 }
+function demoStixBundle(now) {
+  let n = 0;
+  const objects = demoStixObjects(now).filter((o) => o.type !== "indicator" || n++ % 3 !== 1).map(({ _added: _a, ...o }) => o);
+  return { type: "bundle", id: `bundle--${uuidv5(`demo-stix-${Math.floor(now / 864e5)}`)}`, objects };
+}
 
 // backend/taxii.ts
 var ACCEPT_21 = "application/taxii+json;version=2.1";
@@ -1538,6 +1546,8 @@ async function fetchStixObjects(src, opts) {
     } while (next2 && pages2 < opts.maxPages);
     return { objects: objects2, pages: pages2, complete: !next2 };
   }
+  if (src.kind === "demo-stix")
+    return { objects: demoStixBundle(opts.now).objects, pages: 1, complete: true };
   if (!src.url)
     throw new TaxiiError("The connection has no URL", 400);
   if (src.kind === "stix-url") {
@@ -1608,7 +1618,7 @@ async function onRequest(request) {
       const now = Date.now();
       let collections;
       let title;
-      if (source.kind !== "stix-url") {
+      if (!isStixBundle(source)) {
         const d = await discover(source);
         collections = d.collections;
         title = d.title;
@@ -1624,11 +1634,11 @@ async function onRequest(request) {
           });
         }
       }
-      const r = await fetchStixObjects(source.kind === "demo-taxii" ? source : { ...source, taxii: { ...source.taxii ?? { version: "2.1", auth: "none" }, pageSize: 200 } }, { maxPages: 1, deadline: now + 2e4, now });
+      const r = await fetchStixObjects(source.kind === "demo-taxii" || source.kind === "demo-stix" ? source : { ...source, taxii: { ...source.taxii ?? { version: "2.1", auth: "none" }, pageSize: 200 } }, { maxPages: 1, deadline: now + 2e4, now });
       const { stats } = stixToAttributes(r.objects, now);
       return json({
         ok: true,
-        version: source.kind === "stix-url" ? "STIX bundle" : `TAXII ${source.taxii?.version ?? "2.1"}${title ? ` \xB7 ${title}` : ""}`,
+        version: isStixBundle(source) ? "STIX bundle" : `TAXII ${source.taxii?.version ?? "2.1"}${title ? ` \xB7 ${title}` : ""}`,
         collections,
         sampleCount: stats.objects,
         stix: stats,
