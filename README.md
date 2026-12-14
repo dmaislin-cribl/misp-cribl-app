@@ -7,7 +7,7 @@ MISP Intel Bridge brings curated threat intelligence from **MISP** and **STIX/TA
 ## Install
 
 1. Open the [latest release](../../releases/latest) and download `misp-intel-bridge-<version>.tgz`.
-2. In Cribl, go to **Apps**, choose **Add App → Import from file**, and select the `.tgz`.
+2. In Cribl, open **Apps** and import the `.tgz` file.
 3. Open **MISP Intel Bridge** and follow **Guided setup**. Start with **Demo MISP** or **Demo TAXII feed** to see it work right away.
 
 To upgrade, import the newer `.tgz` the same way. Your profiles, connections and run history are kept.
