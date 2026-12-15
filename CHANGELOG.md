@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.3
+- Fix: after **Remove demo data** or **Factory reset**, the result could say that Stream and Edge workers still had the lookups until you reviewed and deployed, even when nothing was waiting (for example, when the lookups had never been committed). The app now checks Stream and Edge before showing the result. The reminder and the **Review and deploy Stream/Edge deletions** button appear only for groups that still have deletions waiting, and the reminder names those groups.
+
 ## 1.7.2
 - Fix: after **Remove demo data** finished, the dialog reopened as if nothing had happened. It showed "Plus 0 stored item(s)", a disabled Remove demo data button and Cancel. It now shows "Demo data removed" with what was removed, and an **OK** button. If there is nothing left to remove, it says so and offers only OK.
 
