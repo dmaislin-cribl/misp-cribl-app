@@ -14,8 +14,9 @@ policies:
   # Lookups in any group: Search (default_search), Stream Worker Groups, Edge Fleets
   - object: '/m/*/system/lookups'
     actions: ['GET', 'PUT', 'POST']
+  # DELETE: Settings › Factory reset removes the app's own lookups (after an explicit confirmation).
   - object: '/m/*/system/lookups/*'
-    actions: ['GET', 'PATCH']
+    actions: ['GET', 'PATCH', 'DELETE']
 
   # Stream/Edge only: commit the app's own lookup files and deploy that commit
   - object: '/version/commit'
@@ -35,10 +36,10 @@ policies:
   - object: '/m/default_search/search/saved'
     actions: ['GET', 'POST']
   - object: '/m/default_search/search/saved/*'
-    actions: ['GET', 'PATCH']
+    actions: ['GET', 'PATCH', 'DELETE']
   - object: '/m/default_search/notifications'
     actions: ['GET', 'POST']
   - object: '/m/default_search/notifications/*'
-    actions: ['GET', 'PATCH']
+    actions: ['GET', 'PATCH', 'DELETE']
   - object: '/notification-targets'
     actions: ['GET']

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+- **Factory reset** (Settings): scans for everything the app created and lists it. After you type RESET it stops all syncs; deletes the app's hunt saved searches and notifications; deletes its lookups in Search, Stream and Edge (committing and deploying only those deletions); and erases every feed, connection, hunt, run record, tutorial progress and saved credential. Things the app did not create are never touched. Run it again to finish an interrupted reset.
+- New permissions for admin review on upgrade: DELETE on the app's lookups, saved searches and notifications (used only by Factory reset).
+- Docs: "Moving from demo to live, and starting over", a new tutorial "Move from the demo feeds to live intel", FAQ and README updates.
+
 ## 1.3.0
 - **Public threat feeds, no MISP server needed:** a new source that reads well-known open feeds directly. No key: CIRCL OSINT (MISP events with galaxies and ATT&CK), Botvrij.eu, abuse.ch Feodo Tracker, OpenPhish, Emerging Threats compromised IPs, C2IntelFeeds, Binary Defense, CINS Army, IPsum, blocklist.de, Phishing Army. With a free abuse.ch Auth-Key: URLhaus, ThreatFox, MalwareBazaar.
 - Tick any mix in Connections or Guided setup (also under "Also set up these feeds"). They curate into one feed with `osint_*` lookups; each indicator keeps the feed it came from (`feed:<id>` tag, event name).

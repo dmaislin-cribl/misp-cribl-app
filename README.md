@@ -23,7 +23,7 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
   * Indicator explorer with filters and full MISP context.
   * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP.
   * Pipeline Kit: generated Stream and Edge pipeline and route JSON that flags MISP hits in flight.
-  * Built-in learning: an introduction wizard on first launch, Help on every page, fourteen hands-on tutorials with saved progress, and full in-app documentation.
+  * Built-in learning: an introduction wizard on first launch, Help on every page, fifteen hands-on tutorials with saved progress, and full in-app documentation.
 * Intended users:
   * Security engineers, detection engineers, threat-intel analysts and Cribl platform owners.
 * Works with:
@@ -95,8 +95,19 @@ Install the newer version with any method above. Feeds, connections, hunts, run 
 * For a real MISP, TAXII server or STIX bundle URL, an admin authorizes the host once under the app's Settings > External API Access. The Connections page generates the exact entry (see Configuration).
 * Strict mode is off for this app. If an admin turns it on, the Cribl Detect status shows as unknown; everything else keeps working.
 
+### Starting Over (Factory Reset)
+To move from the demo feeds to live intel, or to start again, open **Settings › Factory reset**. The app scans for everything it created and lists it, and nothing is deleted until you type `RESET`. It then:
+* stops every scheduled sync;
+* deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet, where it commits and deploys only those deletions. It finds them by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
+* deletes the scheduled hunt saved searches (`misp_hunt_*`) and their notifications in Cribl Search;
+* erases all app data: feeds, connections, hunts, run history, audit trail, snapshots, tutorial progress and the encrypted credentials (MISP and TAXII keys, abuse.ch Auth-Key).
+
+Lookups, searches and notifications the app did not create are never touched, and nothing changes on your MISP, TAXII servers or the public feeds. If a step fails (for example, a group is offline), the result lists what was not removed; run Factory reset again to finish. Detections or pipelines that use the deleted lookups stop matching until a new feed publishes them again.
+
+If you only want to replace demo data with a live source and keep your lookup names, edit the feed in Guided setup and choose the live source instead. The next sync replaces every demo indicator.
+
 ### Uninstalling
-Uninstalling removes the app's KV store: feeds, connections, saved keys, run history and tutorial progress. Lookups and scheduled saved searches the app created stay in Cribl until you remove them.
+Uninstalling removes the app's KV store: feeds, connections, saved keys, run history and tutorial progress. Lookups and scheduled saved searches the app created stay in Cribl until you remove them, so run **Settings › Factory reset** first for a clean removal.
 
 ## Configuration
 
@@ -132,6 +143,7 @@ For a TAXII server or STIX URL, Connections generates the entry the same way: it
 | Take the introduction | Start here | 2 min | Nothing |
 | Run your first sync with Demo MISP | Start here | 5 min | Search |
 | Set up MISP, TAXII and STIX feeds at once | Core | 5 min | Search |
+| Move from the demo feeds to live intel | Core | 5 min | Search |
 | Sync public threat feeds without a MISP server | Start here | 5 min | Search |
 | Explore and triage indicators | Core | 5 min | Search |
 | Hunt for MISP indicators in your data | Core | 10 min | Search |
@@ -171,16 +183,16 @@ Strict mode is off, so calls use the declared policies plus the user's own role.
 |---|---|---|
 | GET | `/api/v1/master/groups` | Detect Search, Stream Worker Groups and Edge Fleets |
 | GET, PUT, POST | `/api/v1/m/{group}/system/lookups` | Upload and create MISP lookups |
-| GET, PATCH | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace MISP lookups |
-| POST | `/api/v1/version/commit` | Commit only the app's lookup files (Stream and Edge targets) |
+| GET, PATCH, DELETE | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace the app's lookups; delete them only in Factory reset |
+| POST | `/api/v1/version/commit` | Commit only the app's lookup files (Stream and Edge targets), including deletions in Factory reset |
 | PATCH | `/api/v1/master/groups/{group}/deploy` | Deploy that commit (Stream and Edge targets) |
 | GET | `/api/v1/m/default_search/search/datasets` | List datasets for hunts |
 | GET, POST | `/api/v1/m/default_search/search/jobs` | Run hunts |
 | GET, PATCH | `/api/v1/m/default_search/search/jobs/{id}` | Hunt status, results and cancel |
 | GET, POST | `/api/v1/m/default_search/search/saved` | Schedule hunts as saved searches |
-| GET, PATCH | `/api/v1/m/default_search/search/saved/{id}` | Update scheduled hunts |
+| GET, PATCH, DELETE | `/api/v1/m/default_search/search/saved/{id}` | Update scheduled hunts; delete them only in Factory reset |
 | GET, POST | `/api/v1/m/default_search/notifications` | Alert on hunt hits |
-| GET, PATCH | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts |
+| GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Factory reset |
 | GET | `/api/v1/notification-targets` | List notification targets |
 
 Every action that creates or replaces something (lookups, saved searches, notifications, sightings, deletes) asks for confirmation first and names exactly what will change.
@@ -239,7 +251,7 @@ This app is a proof of concept for demos and evaluations, including the Cribl De
 ## Known Limitations
 
 * The native Cribl Detect threat-intel feed is a proposed integration and is not enabled.
-* Deleting a hunt in the app does not delete its saved search in Cribl Search.
+* Deleting a single hunt in the app does not delete its saved search in Cribl Search (Factory reset does).
 * Very large MISP instances and TAXII collections are bounded by the 13-minute backend run budget per sync and the 100 requests/minute proxy limit; use a profile time window (sent to TAXII as added_after) for very large feeds. The nightly reconcile rebuilds from scratch.
 * Public threat feeds: each feed is capped at 50,000 indicators per run (Phishing Army has about 150,000), CIRCL OSINT reads the newest events changed in the time window (40 per run by default), and a feed that cannot be read fails the run so its indicators are never withdrawn by mistake. Untick a feed that keeps failing. Lists without dates (OpenPhish, ET, CINS …) count as seen at each sync; per-type lifetimes still apply.
 * STIX patterns a lookup cannot express exactly (CIDR ranges, LIKE/MATCHES, sequences, time windows, Sigma/YARA) are held back, not converted.
