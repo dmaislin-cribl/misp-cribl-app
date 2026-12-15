@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.2
+- Fix: after **Remove demo data** finished, the dialog reopened as if nothing had happened. It showed "Plus 0 stored item(s)", a disabled Remove demo data button and Cancel. It now shows "Demo data removed" with what was removed, and an **OK** button. If there is nothing left to remove, it says so and offers only OK.
+
 ## 1.7.1
 - Fix: the guided setup's "Save and run the first sync" confirmation could push Cancel and Save and sync off-screen when several feeds were set up. It and the Sync now / Rebuild confirmations are now wider, scroll their lookup list, and always show both buttons. Lookups are grouped by feed.
 - US spelling throughout the README, documentation and app (operationalizing, warning lists, honored, canceled, organization).
