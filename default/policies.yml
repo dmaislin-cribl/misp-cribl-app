@@ -18,7 +18,13 @@ policies:
   - object: '/m/*/system/lookups/*'
     actions: ['GET', 'PATCH', 'DELETE']
 
-  # Stream/Edge only: commit the app's own lookup files and deploy that commit
+  # Stream/Edge only, from the app's review dialog: read the group's uncommitted files and diffs (to
+  # show what will be committed and what is left out), commit only the app's own lookup files, and
+  # deploy that commit. The group's commit log comes from GET /master/groups/* (git.log).
+  - object: '/version/status'
+    actions: ['GET']
+  - object: '/version/diff'
+    actions: ['GET']
   - object: '/version/commit'
     actions: ['POST']
   - object: '/master/groups/*/deploy'

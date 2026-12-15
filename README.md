@@ -18,7 +18,7 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
   * STIX Lab: paste or open a bundle and see exactly what it would publish, before connecting a feed.
   * Explainable curation: published events and detection attributes only, warninglists, TLP ceilings, confidence scores and per-type indicator lifetimes. Every held-back indicator has a visible reason.
   * Scheduled, reconciled sync: per-profile schedules (hourly, every 4 hours, daily) plus a nightly full rebuild, so expired or withdrawn indicators disappear everywhere.
-  * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets (commit and deploy of the app's own lookup files only), with separate TLP ceilings per target.
+  * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets, with separate TLP ceilings per target. Stream and Edge lookups are saved each sync and go live when you review, commit and deploy them in the app (see Committing and Deploying to Stream and Edge).
   * Threat Pulse overview: live indicators, changes per run, noise held back, freshness, top events, tags, ATT&CK techniques, TLP and confidence mix, and product coverage. With several feeds, All feeds counts each indicator once, lists every feed with its status, and shows how many indicators more than one source reports.
   * Indicator explorer with filters and full MISP context.
   * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP.
@@ -95,16 +95,29 @@ Install the newer version with any method above. Feeds, connections, hunts, run 
 * For a real MISP, TAXII server or STIX bundle URL, an admin authorizes the host once under the app's Settings > External API Access. The Connections page generates the exact entry (see Configuration).
 * Strict mode is off for this app. If an admin turns it on, the Cribl Detect status shows as unknown; everything else keeps working.
 
+### Committing and Deploying to Stream and Edge
+Search lookups are live as soon as a sync uploads them. Stream Worker Groups and Edge Fleets work differently: workers only use a lookup after it is committed and deployed. The app never does that on its own. Each sync (and each removal) only **saves** the lookups in the group, and the app then reminds you on every page with a **Stream and Edge lookups are not live yet** banner until they are deployed. **Distribution** marks each file as Live, Saved (not committed) or Committed (not deployed).
+
+**Review and deploy…** (in the banner, on Distribution or in Settings) opens a review that works like Stream's own Commit & Deploy screen, one group at a time:
+* **Changes the app will commit:** each of the app's changed files, added, modified or deleted, with its diff. Every lookup is two files, the `.csv` and a `.yml` with its description and tags; both are committed.
+* **Other uncommitted changes in this group are not included:** anything else saved in the group (pipelines, routes, other lookups) is listed and left alone. The commit names only the app's files.
+* **Commits by others that a deploy makes live too:** a Cribl deploy sends the group everything committed up to that commit, so if someone committed changes there and never deployed them, they would go live as well. The review lists those commits (hash, date, author, message) and the deploy button stays disabled until you tick that you checked them. If you are not sure, use **Commit only** and let the owner deploy the group.
+
+Then choose **Commit & Deploy** (or **Commit only**, then **Deploy** later). The app's commits start with `MISP Intel Bridge`. Scheduled syncs keep saving fresh lookups, so after each sync that changed indicators the banner appears again until you deploy.
+
+### Removing the Demo Data
+While any built-in demo feed (Demo MISP, Demo TAXII feed, Demo STIX bundle) is set up, a **Demo intel is active** banner on every page reminds you that hunts and pipelines match sample data. **Remove demo data…** (in the banner, or **Settings › Demo data**) lists exactly what it will remove and then removes the demo connections, their feeds and hunts (with the hunts' scheduled searches and notifications), the demo feeds' lookups in Search, Stream and Edge, and their stored state. It matches the demo feeds' exact lookup file names, so other feeds (for example `misp_2_*` or `osint_*`) are never touched. Search deletions are live at once; Stream and Edge deletions are saved and go live after you review and deploy them. Run history and the audit trail are kept.
+
 ### Starting Over (Factory Reset)
-To move from the demo feeds to live intel, or to start again, open **Settings › Factory reset**. The app scans for everything it created and lists it, and nothing is deleted until you type `RESET`. It then:
+To start again from nothing, open **Settings › Factory reset**. The app scans for everything it created and lists it, and nothing is deleted until you type `RESET`. It then:
 * stops every scheduled sync;
-* deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet, where it commits and deploys only those deletions. It finds them by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
+* deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet. Search deletions are live at once; Stream and Edge deletions are saved and the app keeps one note of them so you can review and deploy them afterwards (the reset ends with **Review and deploy Stream/Edge deletions**). It finds the lookups by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
 * deletes the scheduled hunt saved searches (`misp_hunt_*`) and their notifications in Cribl Search;
 * erases all app data: feeds, connections, hunts, run history, audit trail, snapshots, tutorial progress and the encrypted credentials (MISP and TAXII keys, abuse.ch Auth-Key).
 
 Lookups, searches and notifications the app did not create are never touched, and nothing changes on your MISP, TAXII servers or the public feeds. If a step fails (for example, a group is offline), the result lists what was not removed; run Factory reset again to finish. Detections or pipelines that use the deleted lookups stop matching until a new feed publishes them again.
 
-If you only want to replace demo data with a live source and keep your lookup names, edit the feed in Guided setup and choose the live source instead. The next sync replaces every demo indicator.
+If you only want to replace demo data with a live source and keep your lookup names, edit the feed in Guided setup and choose the live source instead. The next sync replaces every demo indicator. Then remove the demo connections (Remove demo data) so the banner goes away.
 
 ### Uninstalling
 Uninstalling removes the app's KV store: feeds, connections, saved keys, run history and tutorial progress. Lookups and scheduled saved searches the app created stay in Cribl until you remove them, so run **Settings › Factory reset** first for a clean removal.
@@ -161,7 +174,7 @@ Tutorials that need a product you do not have are still shown, marked with what 
 ### Typical Workflow
 1. Open the app and start the Guided setup.
 2. Review the products the app detected and turn on the ones that should receive intel.
-3. Choose a source: Demo MISP, the Demo TAXII feed, Public threat feeds (real open intel, no server), the Demo STIX bundle, your MISP, or a TAXII or STIX feed. Under Also set up these feeds, add more sources to create several feeds in one pass (Add all demo feeds picks all three demos). To add or edit a source at any time, open Connections in the menu.
+3. Choose a source: Demo MISP, the Demo TAXII feed, Public threat feeds (real open intel, no server), the Demo STIX bundle, your MISP, a TAXII server or a STIX bundle URL. Under Also set up these feeds, add more sources to create several feeds in one pass (Add all demo feeds picks all three demos). To add or edit a source at any time, open Connections in the menu.
 4. Adjust curation rules and run the live preview.
 5. Pick targets and a schedule, review, and run the first sync.
 6. Open Hunts, run a sweep against your datasets, schedule it with a notification, and send sightings for real hits.
@@ -183,16 +196,17 @@ Strict mode is off, so calls use the declared policies plus the user's own role.
 |---|---|---|
 | GET | `/api/v1/master/groups` | Detect Search, Stream Worker Groups and Edge Fleets |
 | GET, PUT, POST | `/api/v1/m/{group}/system/lookups` | Upload and create MISP lookups |
-| GET, PATCH, DELETE | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace the app's lookups; delete them only in Factory reset |
-| POST | `/api/v1/version/commit` | Commit only the app's lookup files (Stream and Edge targets), including deletions in Factory reset |
-| PATCH | `/api/v1/master/groups/{group}/deploy` | Deploy that commit (Stream and Edge targets) |
+| GET, PATCH, DELETE | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace the app's lookups; delete them only in Remove demo data and Factory reset |
+| GET | `/api/v1/version/status`, `/api/v1/version/diff` | Review: list a group's uncommitted files and show the diff of the app's files |
+| POST | `/api/v1/version/commit` | Commit only the app's lookup files (`.csv` and `.yml`) in a Stream or Edge group, when you choose Commit in the review |
+| PATCH | `/api/v1/master/groups/{group}/deploy` | Deploy that commit, when you choose Deploy in the review |
 | GET | `/api/v1/m/default_search/search/datasets` | List datasets for hunts |
 | GET, POST | `/api/v1/m/default_search/search/jobs` | Run hunts |
 | GET, PATCH | `/api/v1/m/default_search/search/jobs/{id}` | Hunt status, results and cancel |
 | GET, POST | `/api/v1/m/default_search/search/saved` | Schedule hunts as saved searches |
-| GET, PATCH, DELETE | `/api/v1/m/default_search/search/saved/{id}` | Update scheduled hunts; delete them only in Factory reset |
+| GET, PATCH, DELETE | `/api/v1/m/default_search/search/saved/{id}` | Update scheduled hunts; delete them only in Remove demo data and Factory reset |
 | GET, POST | `/api/v1/m/default_search/notifications` | Alert on hunt hits |
-| GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Factory reset |
+| GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Remove demo data and Factory reset |
 | GET | `/api/v1/notification-targets` | List notification targets |
 
 Every action that creates or replaces something (lookups, saved searches, notifications, sightings, deletes) asks for confirmation first and names exactly what will change.
@@ -280,6 +294,12 @@ Check:
 
 ### A Sync Failed
 The previous lookups stay in place. Open Activity for the run log.
+
+### Stream Or Edge Pipelines Do Not See New Indicators
+The lookups are saved but not deployed yet. Open **Review and deploy…** from the banner or Distribution and choose **Commit & Deploy**. If the deploy button is disabled, the group has commits by others that were never deployed: check them and tick the confirmation, or use **Commit only** and ask their owner to deploy the group.
+
+### Upgrading From 1.4.x Leaves `.yml` Lookup Files Uncommitted
+Versions before 1.5.0 committed only each lookup's `.csv`, so its `.yml` metadata file stayed uncommitted in the group. The review now lists those `.yml` files with the app's changes; Commit & Deploy commits them.
 
 ### A Public Threat Feed Fails
 The run log names the feed. Public feeds move or go offline now and then; a failing feed fails the whole run so its indicators are not withdrawn. Untick it in Connections › Public threat feeds and sync again. A 401 or "unknown_auth_key" from URLhaus, ThreatFox or MalwareBazaar means the abuse.ch Auth-Key is missing or wrong: replace it in the same connection. A 403 from the platform proxy means an admin removed the feed host from External API Access.

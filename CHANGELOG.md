@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0
+- **Stream and Edge: you review, commit and deploy in the app.** Syncs (and demo removal and Factory reset) now only save lookups in Stream Worker Groups and Edge Fleets; nothing is committed or deployed automatically. A "Stream and Edge lookups are not live yet" banner stays on every page until they are deployed, and Distribution marks each file Live, Saved or Committed.
+- **Review and deploy** works like Stream's Commit & Deploy screen, per group: the app's changed files with diffs, other people's uncommitted changes (listed and left out), and commits by others that a deploy would make live too (deploy stays disabled until you confirm them). Commit & Deploy, Commit only, or Deploy. Only the app's own files are committed.
+- Fix: each Stream/Edge lookup is a `.csv` plus a `.yml` metadata file; earlier versions committed only the `.csv`. The review now lists and commits the leftover `.yml` files.
+- **Demo intel is active** banner while any demo feed is set up, with **Remove demo data**: removes the demo connections, their feeds, hunts (with scheduled searches and alerts), lookups and stored state. Exact file names only, so other feeds are never touched. Also in Settings › Demo data.
+- Guided setup: Demo STIX bundle, TAXII server and STIX bundle URL are now separate source tiles (seven in all); each remote kind lists only its own saved connections and opens the editor preset to that kind.
+- New permissions for admin review on upgrade: GET `/version/status` and `/version/diff` (read-only, for the review).
+- Docs, README, tutorials and page help updated.
+
 ## 1.4.1
 - Fix: **OpenPhish** and **Binary Defense** failed with "private broker request failed". Both sites now redirect, and the Cribl app platform does not follow redirects. The app now reads their final addresses: OpenPhish from `raw.githubusercontent.com/openphish/public_feed/`, Binary Defense from `binarydefense.com`.
 - External API Access changes for admin review on upgrade: `openphish.com` removed, `www.binarydefense.com` replaced by `binarydefense.com`, `/openphish/public_feed/` path added for `raw.githubusercontent.com`.

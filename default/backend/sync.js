@@ -2358,6 +2358,21 @@ async function fetchFeeds(src, o) {
   return { attrs, stats };
 }
 
+// shared/deploy.ts
+var PENDING_KEY = "deploy/pending";
+var EMPTY_PENDING = { groups: {} };
+function mergePending(prev, group, kind, files, reason, now) {
+  const groups = { ...prev?.groups ?? {} };
+  const cur = groups[group];
+  groups[group] = {
+    kind,
+    files: [.../* @__PURE__ */ new Set([...cur?.files ?? [], ...files])].sort(),
+    reasons: [reason, ...(cur?.reasons ?? []).filter((r) => r !== reason)].slice(0, 10),
+    updatedAt: now
+  };
+  return { groups };
+}
+
 // shared/kvlimits.ts
 var KV_MAX_VALUE = 100 * 1024;
 var KV_SAFE_VALUE = 90 * 1024;
@@ -2514,15 +2529,6 @@ async function upsertLookup(group, file, csv, description) {
   }
   const item = res?.items?.[0];
   return { version: item?.version, size: item?.size };
-}
-async function commitAndDeploy(group, files, message) {
-  const paths = files.map((f) => `groups/${group}/data/lookups/${f}`);
-  const commit = await sendJson("POST", "/version/commit", { message, group, files: paths });
-  const version = commit?.items?.[0]?.commit;
-  if (!version)
-    return void 0;
-  await sendJson("PATCH", `/master/groups/${encodeURIComponent(group)}/deploy`, { version });
-  return version;
 }
 function publishOk(kind, group, file, rows, version) {
   return { target: `${kind}:${group}`, kind, group, file, rows, ok: true, version, at: Date.now() };
@@ -2693,18 +2699,8 @@ async function publishTargets(profile, iocs, ctx) {
         results.push(publishFail(t.kind, t.group, f, scoped[b].length, String(err instanceof Error ? err.message : err)));
       }
     }
-    if (files.length) {
-      try {
-        const v = await commitAndDeploy(t.group, files, `MISP Intel Bridge: ${profile.name} (${files.length} lookup(s))`);
-        ctx.log(`${t.kind === "edge" ? "Edge fleet" : "Stream group"} ${t.group}: committed and deployed ${v ?? "(no changes)"}`);
-      } catch (err) {
-        const msg = `Lookups uploaded but commit/deploy failed: ${err instanceof Error ? err.message : String(err)}`;
-        ctx.log(`${t.group}: ${msg}`);
-        for (const r of results)
-          if (r.ok)
-            Object.assign(r, { ok: false, message: msg });
-      }
-    }
+    if (files.length)
+      ctx.log(`${t.kind === "edge" ? "Edge fleet" : "Stream group"} ${t.group}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
     out.push(...results);
   }
   return out;
@@ -2779,7 +2775,16 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       published: run.targets
     };
     const runIndex = await kvGetJson(K.runIndex, []);
+    let pending = null;
+    if (!unchanged) {
+      for (const t of run.targets) {
+        if (t.kind !== "stream" && t.kind !== "edge" || !t.ok)
+          continue;
+        pending = mergePending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), t.group, t.kind, [t.file], `Sync: ${profile.name}`, ctx.now);
+      }
+    }
     await kvBulkPutJson([
+      ...pending ? [{ key: PENDING_KEY, value: pending }] : [],
       ...unchanged ? [] : [...chunks, ...hashChunks, { key: K.snapIndex(profile.id), value: index }],
       { key: K.state(profile.id), value: state },
       { key: K.run(runId), value: boundRun(run) },
