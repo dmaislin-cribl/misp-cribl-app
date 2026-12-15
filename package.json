@@ -1,9 +1,9 @@
 {
   "name": "misp-intel-bridge",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "displayName": "MISP Intel Bridge",
   "description": "Bring MISP threat intelligence to every Cribl product you own: curated, scheduled IOC sync to Search, Stream and Edge lookups, guided hunts, and sightings back to MISP.",
-  "author": "dmaislin-cribl",
+  "author": "David Maislin (Cribl)",
   "cribl": {
     "type": "app",
     "createAppScriptVersion": "1.5.0"

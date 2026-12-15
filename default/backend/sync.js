@@ -2360,7 +2360,13 @@ async function fetchFeeds(src, o) {
 
 // shared/deploy.ts
 var PENDING_KEY = "deploy/pending";
+var COMMIT_PREFIX = "MISP Intel Bridge";
 var EMPTY_PENDING = { groups: {} };
+function lookupPaths(group, file) {
+  const base = `groups/${group}/data/lookups/`;
+  const meta = `${file.replace(/\.csv$/i, "")}.yml`;
+  return [`${base}${file}`, `${base}${meta}`];
+}
 function mergePending(prev, group, kind, files, reason, now) {
   const groups = { ...prev?.groups ?? {} };
   const cur = groups[group];
@@ -2371,6 +2377,64 @@ function mergePending(prev, group, kind, files, reason, now) {
     updatedAt: now
   };
   return { groups };
+}
+function dropPending(prev, group) {
+  const groups = { ...prev?.groups ?? {} };
+  delete groups[group];
+  return { groups };
+}
+function needsCommit(s) {
+  return s.appChanges.length > 0;
+}
+function ourUndeployed(s) {
+  return s.undeployed.find((c) => c.ours);
+}
+function othersIncluded(s) {
+  if (needsCommit(s))
+    return s.undeployed.filter((c) => !c.ours);
+  const target = ourUndeployed(s);
+  if (!target)
+    return [];
+  const at = s.undeployed.indexOf(target);
+  return s.undeployed.slice(at + 1).filter((c) => !c.ours);
+}
+function stateOf(f) {
+  const code = `${f.index ?? ""}${f.working_dir ?? ""}`;
+  if (code.includes("?") || code.includes("A"))
+    return "added";
+  if (code.includes("D"))
+    return "deleted";
+  if (code.includes("R"))
+    return "renamed";
+  if (code.includes("M"))
+    return "modified";
+  return "changed";
+}
+function analyzeGroup(group, kind, files, status, info, record) {
+  const out = { group, kind, workerCount: info?.workerCount, appChanges: [], otherChanges: [], undeployed: [], record, deployedVersion: info?.configVersion };
+  const owner = /* @__PURE__ */ new Map();
+  for (const f of files)
+    for (const p of lookupPaths(group, f))
+      owner.set(p, f);
+  for (const f of status) {
+    const lookup = owner.get(f.path);
+    const change = { path: f.path, lookup: lookup ?? "", state: stateOf(f) };
+    if (lookup)
+      out.appChanges.push(change);
+    else
+      out.otherChanges.push(change);
+  }
+  const deployed = (info?.configVersion ?? "").split("-")[0];
+  for (const c of info?.git?.log ?? []) {
+    if (deployed && c.hash.startsWith(deployed))
+      break;
+    out.undeployed.push({ hash: c.hash, date: c.date ?? "", message: c.message ?? "", author: c.author_name ?? "", ours: (c.message ?? "").startsWith(COMMIT_PREFIX) });
+  }
+  out.undeployed = out.undeployed.slice(0, 50);
+  return out;
+}
+function isAutoDeploy(p, group) {
+  return (p.targets.autoDeploy ?? []).includes(group) && (p.targets.stream.includes(group) || p.targets.edge.includes(group));
 }
 
 // shared/kvlimits.ts
@@ -2540,6 +2604,33 @@ function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
+// backend/deploy.ts
+async function autoCommitDeploy(group, kind, files, message) {
+  const enc = encodeURIComponent(group);
+  const [status, info] = await Promise.all([
+    getJson2(`/version/status?group=${enc}`),
+    getJson2(`/master/groups/${enc}?fields=configVersion,workerCount,git.log`)
+  ]);
+  const s = analyzeGroup(group, kind, files, status?.items?.[0]?.files ?? [], info?.items?.[0]);
+  const others = othersIncluded(s);
+  if (others.length) {
+    return { skipped: `${others.length} commit(s) by others in ${group} are not deployed yet and would go live too (newest: "${others[0].message}" by ${others[0].author || "unknown"}). Review and deploy it in the app.` };
+  }
+  let version;
+  if (needsCommit(s)) {
+    const res = await sendJson("POST", "/version/commit", { message, group, files: s.appChanges.map((c) => c.path) });
+    version = res?.items?.[0]?.commit;
+    if (!version)
+      return { skipped: "The commit returned no version, so nothing was deployed." };
+  } else {
+    version = ourUndeployed(s)?.hash;
+  }
+  if (!version)
+    return {};
+  await sendJson("PATCH", `/master/groups/${enc}/deploy`, { version });
+  return { deployed: version };
+}
+
 // backend/engine.ts
 var SEARCH_GROUP = "default_search";
 var PAGE_SIZE = 1e3;
@@ -2637,7 +2728,7 @@ function boundRun(run) {
 function slimRun(run) {
   return { ...run, message: clip(run.message, 300), log: [], targets: run.targets.map((t) => ({ ...t, message: clip(t.message, 160) })) };
 }
-async function publishTargets(profile, iocs, ctx) {
+async function publishTargets(profile, iocs, ctx, deploys) {
   const out = [];
   const share = profile.targets.taxii?.sourceId;
   if (share) {
@@ -2699,8 +2790,29 @@ async function publishTargets(profile, iocs, ctx) {
         results.push(publishFail(t.kind, t.group, f, scoped[b].length, String(err instanceof Error ? err.message : err)));
       }
     }
-    if (files.length)
-      ctx.log(`${t.kind === "edge" ? "Edge fleet" : "Stream group"} ${t.group}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
+    const where = `${t.kind === "edge" ? "Edge fleet" : "Stream group"} ${t.group}`;
+    if (files.length && isAutoDeploy(profile, t.group)) {
+      try {
+        const rec = (await kvGetJson(PENDING_KEY, EMPTY_PENDING)).groups[t.group];
+        const r = await autoCommitDeploy(t.group, t.kind, [.../* @__PURE__ */ new Set([...files, ...rec?.files ?? []])], `${COMMIT_PREFIX}: ${profile.name} sync (${files.length} lookup(s), automatic)`);
+        if (r.deployed) {
+          deploys.deployed.push(t.group);
+          ctx.log(`${where}: committed the app's lookup files and deployed ${r.deployed.slice(0, 8)} (automatic deploy is on)`);
+        } else if (r.skipped) {
+          deploys.skipped[t.group] = r.skipped;
+          ctx.log(`${where}: lookups saved, automatic deploy skipped: ${r.skipped}`);
+        } else {
+          deploys.deployed.push(t.group);
+          ctx.log(`${where}: lookups unchanged, nothing to deploy`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deploys.skipped[t.group] = `Automatic commit/deploy failed: ${msg}`;
+        ctx.log(`${where}: lookups saved, automatic commit/deploy failed: ${msg}`);
+      }
+    } else if (files.length) {
+      ctx.log(`${where}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
+    }
     out.push(...results);
   }
   return out;
@@ -2748,12 +2860,13 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     run.added = hashes.filter((h) => !prev.has(h)).length;
     run.removed = [...prev].filter((h) => !next.has(h)).length;
     say(`Changes since last run: +${run.added} / -${run.removed}`);
+    const deploys = { deployed: [], skipped: {} };
     const unchanged = !force && prevIndex?.setHash === setHash && prevState?.lastStatus === "success";
     if (unchanged) {
       say("No changes: lookups already current, nothing to publish");
       run.targets = prevState?.published ?? [];
     } else {
-      run.targets = await publishTargets(profile, cur.iocs, { ...ctx, log: say });
+      run.targets = await publishTargets(profile, cur.iocs, { ...ctx, log: say }, deploys);
     }
     const failed = run.targets.filter((t) => !t.ok).length;
     run.status = failed === 0 ? "success" : failed === run.targets.length ? "failed" : "partial";
@@ -2778,10 +2891,13 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     let pending = null;
     if (!unchanged) {
       for (const t of run.targets) {
-        if (t.kind !== "stream" && t.kind !== "edge" || !t.ok)
+        if (t.kind !== "stream" && t.kind !== "edge" || !t.ok || deploys.deployed.includes(t.group))
           continue;
-        pending = mergePending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), t.group, t.kind, [t.file], `Sync: ${profile.name}`, ctx.now);
+        const why = deploys.skipped[t.group] ? `Sync: ${profile.name} (automatic deploy skipped: ${deploys.skipped[t.group]})` : `Sync: ${profile.name}`;
+        pending = mergePending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), t.group, t.kind, [t.file], why, ctx.now);
       }
+      for (const g of deploys.deployed)
+        pending = dropPending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), g);
     }
     await kvBulkPutJson([
       ...pending ? [{ key: PENDING_KEY, value: pending }] : [],

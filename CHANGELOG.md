@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+- **Automatic deploy (opt-in, per group).** In Guided setup › Distribute, tick "Commit and deploy … automatically after each sync" for the Stream Worker Groups and Edge Fleets you want automated. After each sync the app commits only its own lookup files there and deploys them. Other saved changes are never included, and the deploy is skipped (left for your review, with the reason) when the group has commits by others that are not deployed yet.
+- **Separate Stream and Edge reviews.** Review Stream… and Review Edge… (banner, Distribution, Settings) list every group with waiting changes; tick several and choose Commit & Deploy selected, or open Review files on one group for the full diff view.
+- **Factory reset and Remove demo data** can commit and deploy the Stream/Edge deletions right away: one checkbox per group, pre-ticked where automatic deploy was on, unavailable where others' undeployed commits would go live too. Only the app's deleted `.csv` and `.yml` files are committed.
+- Fix: **Cribl Detect showed "Status unknown" / "Not in this org"** even when installed. Cribl does not let apps call `/apps`, so the app now finds Detect through its `cribl-siem` security pack and `sec_ocsf_detection_*` datasets in `default_search`. This works with Strict mode on or off.
+- New permission for admin review on upgrade: GET `/m/default_search/packs/cribl-siem` (read-only).
+- Publisher shown as David Maislin (Cribl). Docs, README and tutorials updated.
+
 ## 1.5.0
 - **Stream and Edge: you review, commit and deploy in the app.** Syncs (and demo removal and Factory reset) now only save lookups in Stream Worker Groups and Edge Fleets; nothing is committed or deployed automatically. A "Stream and Edge lookups are not live yet" banner stays on every page until they are deployed, and Distribution marks each file Live, Saved or Committed.
 - **Review and deploy** works like Stream's Commit & Deploy screen, per group: the app's changed files with diffs, other people's uncommitted changes (listed and left out), and commits by others that a deploy would make live too (deploy stays disabled until you confirm them). Commit & Deploy, Commit only, or Deploy. Only the app's own files are committed.

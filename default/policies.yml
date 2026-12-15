@@ -1,6 +1,5 @@
-# Every Cribl API path the app (UI + backend) calls. Strict mode is off: the app may also use the
-# signed-in user's own permissions (used only to check whether Cribl Detect is installed via /apps,
-# which the platform does not allow in policies).
+# Every Cribl API path the app (UI + backend) calls. The app works in Strict mode too: it does not rely
+# on the signed-in user's own permissions.
 # Path syntax: `*` matches one path segment; a trailing `*` matches the rest. (`:gid` is NOT a
 # wildcard: the platform matches it literally, which made every lookup write a 403.)
 policies:
@@ -29,6 +28,9 @@ policies:
     actions: ['POST']
   - object: '/master/groups/*/deploy'
     actions: ['PATCH']
+  # Cribl Detect: its security pack in default_search (apps may not call /apps).
+  - object: '/m/default_search/packs/cribl-siem'
+    actions: ['GET']
 
   # Hunts: datasets list, search jobs, scheduled saved searches, notification targets (read)
   - object: '/m/default_search/search/datasets'

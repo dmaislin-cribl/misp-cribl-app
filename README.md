@@ -41,7 +41,7 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
 ## Before You Install
 
 * Required Cribl product or deployment type: Cribl.Cloud with the App Platform on an Enterprise plan (backend functions and outbound access).
-* Required permissions or roles: an admin installs and shares the app. Strict mode is off: the app calls the Cribl API paths listed below, plus `GET /api/v1/apps` with the signed-in user's own permissions to check whether Cribl Detect is installed.
+* Required permissions or roles: an admin installs and shares the app. The app calls only the Cribl API paths listed below, so it works with Strict mode on or off. It finds Cribl Detect through Detect's security pack (`cribl-siem`) and detection datasets in `default_search`.
 * Required external systems or APIs: none for the demo feeds. Public threat feeds need outbound HTTPS to the feed hosts, which ship with the app. For your own intel, a MISP instance, TAXII server or STIX bundle URL reachable from Cribl.Cloud over HTTPS.
 * Required configuration values: for MISP, the base URL and an API key for a user with read access (and sightings permission if you send sightings). For TAXII, the discovery URL or API root and the sign-in the server needs.
 * Known limits or prerequisites: private IP addresses are blocked for outbound calls. The IOC explorer shows up to 30,000 indicators per profile; lookups hold the full set.
@@ -93,25 +93,27 @@ Install the newer version with any method above. Feeds, connections, hunts, run 
 ### After Installing
 * Share the app with its users. The demo feeds work straight away.
 * For a real MISP, TAXII server or STIX bundle URL, an admin authorizes the host once under the app's Settings > External API Access. The Connections page generates the exact entry (see Configuration).
-* Strict mode is off for this app. If an admin turns it on, the Cribl Detect status shows as unknown; everything else keeps working.
+* Strict mode can be on or off; the app needs only the paths it declares.
 
 ### Committing and Deploying to Stream and Edge
-Search lookups are live as soon as a sync uploads them. Stream Worker Groups and Edge Fleets work differently: workers only use a lookup after it is committed and deployed. The app never does that on its own. Each sync (and each removal) only **saves** the lookups in the group, and the app then reminds you on every page with a **Stream and Edge lookups are not live yet** banner until they are deployed. **Distribution** marks each file as Live, Saved (not committed) or Committed (not deployed).
+Search lookups are live as soon as a sync uploads them. Stream Worker Groups and Edge Fleets work differently: workers only use a lookup after it is committed and deployed. By default the app does not do that on its own: each sync only **saves** the lookups in the group, and the app then reminds you on every page with a **Stream and Edge lookups are not live yet** banner until they are deployed. **Distribution** marks each file as Live, Saved (not committed) or Committed (not deployed).
 
-**Review and deploy…** (in the banner, on Distribution or in Settings) opens a review that works like Stream's own Commit & Deploy screen, one group at a time:
+**Review Stream…** and **Review Edge…** (in the banner, on Distribution or in Settings) open separate reviews for Stream Worker Groups and Edge Fleets, so you can deploy one product without the other. The review lists every group with waiting changes; tick the ones to deploy and choose **Commit & Deploy selected**, or open **Review files** on a group to see exactly what is committed, which works like Stream's own Commit & Deploy screen:
 * **Changes the app will commit:** each of the app's changed files, added, modified or deleted, with its diff. Every lookup is two files, the `.csv` and a `.yml` with its description and tags; both are committed.
 * **Other uncommitted changes in this group are not included:** anything else saved in the group (pipelines, routes, other lookups) is listed and left alone. The commit names only the app's files.
 * **Commits by others that a deploy makes live too:** a Cribl deploy sends the group everything committed up to that commit, so if someone committed changes there and never deployed them, they would go live as well. The review lists those commits (hash, date, author, message) and the deploy button stays disabled until you tick that you checked them. If you are not sure, use **Commit only** and let the owner deploy the group.
 
 Then choose **Commit & Deploy** (or **Commit only**, then **Deploy** later). The app's commits start with `MISP Intel Bridge`. Scheduled syncs keep saving fresh lookups, so after each sync that changed indicators the banner appears again until you deploy.
 
+**Automatic deploy (opt-in, per group).** In **Guided setup › Distribute**, under each feed's Stream and Edge targets, tick **Commit and deploy <group> automatically after each sync** for the Worker Groups and Fleets you want automated. After every sync the app then commits only its own lookup files in those groups and deploys them, with no review. It never includes other saved changes, and it skips the deploy (leaving it for your review, with the reason in the banner and the run log) when the group has commits by others that are not deployed yet, because a deploy would make those live too. Groups you do not tick keep the review flow above. **Settings › Stream and Edge deploys** lists which groups are automated.
+
 ### Removing the Demo Data
-While any built-in demo feed (Demo MISP, Demo TAXII feed, Demo STIX bundle) is set up, a **Demo intel is active** banner on every page reminds you that hunts and pipelines match sample data. **Remove demo data…** (in the banner, or **Settings › Demo data**) lists exactly what it will remove and then removes the demo connections, their feeds and hunts (with the hunts' scheduled searches and notifications), the demo feeds' lookups in Search, Stream and Edge, and their stored state. It matches the demo feeds' exact lookup file names, so other feeds (for example `misp_2_*` or `osint_*`) are never touched. Search deletions are live at once; Stream and Edge deletions are saved and go live after you review and deploy them. Run history and the audit trail are kept.
+While any built-in demo feed (Demo MISP, Demo TAXII feed, Demo STIX bundle) is set up, a **Demo intel is active** banner on every page reminds you that hunts and pipelines match sample data. **Remove demo data…** (in the banner, or **Settings › Demo data**) lists exactly what it will remove and then removes the demo connections, their feeds and hunts (with the hunts' scheduled searches and notifications), the demo feeds' lookups in Search, Stream and Edge, and their stored state. It matches the demo feeds' exact lookup file names, so other feeds (for example `misp_2_*` or `osint_*`) are never touched. Search deletions are live at once. For Stream and Edge, the confirmation lists each group with deletions and a **commit and deploy the deletions right after** checkbox (ticked for groups where the feed had automatic deploy on, and unavailable where others' undeployed commits would go live too); unticked groups keep the deletions saved for you to review and deploy. Run history and the audit trail are kept.
 
 ### Starting Over (Factory Reset)
 To start again from nothing, open **Settings › Factory reset**. The app scans for everything it created and lists it, and nothing is deleted until you type `RESET`. It then:
 * stops every scheduled sync;
-* deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet. Search deletions are live at once; Stream and Edge deletions are saved and the app keeps one note of them so you can review and deploy them afterwards (the reset ends with **Review and deploy Stream/Edge deletions**). It finds the lookups by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
+* deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet. Search deletions are live at once; for Stream and Edge, groups you tick in the confirmation (**commit and deploy the deletions right after**; pre-ticked where a feed had automatic deploy on) get a commit of only the app's deleted files, deployed at once; the rest stay saved and the reset ends with **Review and deploy Stream/Edge deletions**. It finds the lookups by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
 * deletes the scheduled hunt saved searches (`misp_hunt_*`) and their notifications in Cribl Search;
 * erases all app data: feeds, connections, hunts, run history, audit trail, snapshots, tutorial progress and the encrypted credentials (MISP and TAXII keys, abuse.ch Auth-Key).
 
@@ -188,7 +190,7 @@ Tutorials that need a product you do not have are still shown, marked with what 
 
 ## Permissions
 
-Strict mode is off, so calls use the declared policies plus the user's own role. If a call is not allowed, the page explains what is missing and the rest of the app keeps working.
+Calls use the declared policies. If a call is not allowed, the page explains what is missing and the rest of the app keeps working.
 
 ### Cribl API Endpoints Used
 
@@ -260,7 +262,7 @@ The Demo MISP, the Demo TAXII feed and the Demo STIX bundle make no external cal
 ## Support
 
 ### Internal Only
-This app is a proof of concept for demos and evaluations, including the Cribl Detect integration discussion. It is not a supported production app. Owner: Cribl Solutions Engineering (app author dmaislin-cribl).
+This app is a proof of concept for demos and evaluations, including the Cribl Detect integration discussion. It is not a supported production app. Owner: Cribl Solutions Engineering (app author David Maislin, Cribl).
 
 ## Known Limitations
 
@@ -276,7 +278,8 @@ This app is a proof of concept for demos and evaluations, including the Cribl De
 
 ### The App Opens But Some Features Do Not Work
 Possible causes:
-* A call was blocked: check the user's role, and whether an admin turned Strict mode on in the app's Permissions tab. With Strict mode on, Detect status shows as unknown.
+* A call was blocked: check that the app's declared permissions were approved at install, and the user's access to the app.
+* Detect shows as not set up although it is installed: the app looks for the `cribl-siem` security pack and the `sec_ocsf_detection_*` datasets in `default_search`, which Detect creates when you link a Lakehouse engine in Detect. Until then there is nothing for the app to see.
 * No sync has run yet: hunts need the `<prefix>_all` lookup in default_search.
 
 ### The App Cannot Connect To A TAXII Server
