@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.1
+- Fix: the guided setup's "Save and run the first sync" confirmation could push Cancel and Save and sync off-screen when several feeds were set up. It and the Sync now / Rebuild confirmations are now wider, scroll their lookup list, and always show both buttons. Lookups are grouped by feed.
+- US spelling throughout the README, documentation and app (operationalizing, warning lists, honored, canceled, organization).
+
 ## 1.7.0
 - **Strict mode is off by default** on new installs. The app still declares every Cribl API path it uses, so it also works when an admin turns Strict mode on.
 - **Cribl Detect** is now recognized from its `sec_ocsf_detection_*` datasets in Cribl Search. The `cribl-siem` pack check is gone; Detect uses the app's Search lookups.

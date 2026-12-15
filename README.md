@@ -4,7 +4,7 @@ Curated MISP, STIX/TAXII and public OSINT threat intelligence, kept in sync as l
 
 ## Summary
 
-MISP Intel Bridge is a Cribl app for operationalising threat intelligence from MISP and from any STIX 2.x / TAXII 2.x feed. It helps security teams turn raw MISP events or STIX objects into detection-grade indicators, publish them as lookups to Cribl Search, Stream and Edge on a schedule, and find those indicators in their data. It works with any product mix: Search alone, Stream alone, or Search, Stream, Edge and Lake together. Cribl Detect is optional.
+MISP Intel Bridge is a Cribl app for operationalizing threat intelligence from MISP and from any STIX 2.x / TAXII 2.x feed. It helps security teams turn raw MISP events or STIX objects into detection-grade indicators, publish them as lookups to Cribl Search, Stream and Edge on a schedule, and find those indicators in their data. It works with any product mix: Search alone, Stream alone, or Search, Stream, Edge and Lake together. Cribl Detect is optional.
 
 ## What This App Does
 
@@ -13,10 +13,10 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
   * Guided setup that detects your Cribl products, connects a source (MISP, a TAXII collection, a STIX bundle URL, or the built-in Demo MISP, Demo TAXII feed or Demo STIX bundle), previews curation and launches the first sync.
   * Public threat feeds, no MISP server needed: read 14 well-known open feeds directly — CIRCL OSINT (MISP feed format, with events, galaxies and ATT&CK), Botvrij.eu, abuse.ch Feodo Tracker, OpenPhish, Emerging Threats compromised IPs, C2IntelFeeds, Binary Defense, CINS Army, IPsum, blocklist.de and Phishing Army with no key, plus abuse.ch URLhaus, ThreatFox and MalwareBazaar with a free abuse.ch Auth-Key. They curate into one feed (`osint_*` lookups) and every indicator keeps the feed it came from.
   * Several feeds at once: set up MISP, TAXII and STIX sources in one pass. Each becomes its own feed with its own lookups (`misp_*`, `taxii_*`, `stix_*`), schedule and history.
-  * STIX and TAXII: TAXII 2.1 and 2.0 clients with discovery, collection choice, paging and sign-in (Basic, token or API-key header); a STIX 2.0/2.1 pattern parser that turns indicators into lookup rows and holds back what a lookup cannot express, with the reason; reports, ATT&CK relationships, TLP 1.0/2.0 markings, confidence, valid_until and revocation honoured.
+  * STIX and TAXII: TAXII 2.1 and 2.0 clients with discovery, collection choice, paging and sign-in (Basic, token or API-key header); a STIX 2.0/2.1 pattern parser that turns indicators into lookup rows and holds back what a lookup cannot express, with the reason; reports, ATT&CK relationships, TLP 1.0/2.0 markings, confidence, valid_until and revocation honored.
   * STIX out: export the curated set as a STIX 2.1 bundle with stable ids, share it to a writable TAXII collection on every sync, and send hunt sightings to TAXII as STIX sighting objects.
   * STIX Lab: paste or open a bundle and see exactly what it would publish, before connecting a feed.
-  * Explainable curation: published events and detection attributes only, warninglists, TLP ceilings, confidence scores and per-type indicator lifetimes. Every held-back indicator has a visible reason.
+  * Explainable curation: published events and detection attributes only, warning lists, TLP ceilings, confidence scores and per-type indicator lifetimes. Every held-back indicator has a visible reason.
   * Scheduled, reconciled sync: per-profile schedules (hourly, every 4 hours, daily) plus a nightly full rebuild, so expired or withdrawn indicators disappear everywhere.
   * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets, with separate TLP ceilings per target. Stream and Edge lookups are saved each sync and go live when you review, commit and deploy them in the app (see Committing and Deploying to Stream and Edge).
   * Threat Pulse overview: live indicators, changes per run, noise held back, freshness, top events, tags, ATT&CK techniques, TLP and confidence mix, and product coverage. With several feeds, All feeds counts each indicator once, lists every feed with its status, and shows how many indicators more than one source reports.
@@ -135,7 +135,7 @@ Sources (MISP, TAXII, STIX bundle URLs, Public threat feeds and the demos) are m
 | abuse.ch Auth-Key | For URLhaus, ThreatFox, MalwareBazaar | Free key from auth.abuse.ch, saved once in the Public threat feeds connection; encrypted, injected only on the abuse.ch API hosts | (secret) | shared |
 | CIRCL events per run | For CIRCL OSINT | Newest MISP events changed in the profile's time window (or newest overall), read per sync (1–200) | `40` | shared |
 | TAXII collection | For TAXII | Chosen from the collections discovery lists; writable collections can receive sightings and shares | `Indicators` | shared |
-| Curation rules | Yes | Published only, to_ids only, warninglists, types, minimum confidence, highest TLP, tags, lifetimes | defaults are safe | per profile |
+| Curation rules | Yes | Published only, to_ids only, warning lists, types, minimum confidence, highest TLP, tags, lifetimes | defaults are safe | per profile |
 | Targets | Yes | Search, Stream Worker Groups, Edge Fleets, an optional TAXII collection to share to, TLP ceilings | Search only | per profile |
 | Lookup prefix | Yes | Name prefix for lookups, unique per feed. New feeds get `misp`, `taxii`, `stix` or `osint` (with `_2`, `_3` if taken) | `misp` → `misp_ip.csv`, `misp_all.csv` | per profile |
 | Schedule | Yes | Hourly, every 4 hours, daily at an hour, or manual | Hourly | per profile |
