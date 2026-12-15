@@ -47,6 +47,10 @@ var IOC_COLUMNS = [
 function isStixSource(s) {
   return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii" || s.kind === "demo-stix";
 }
+var PREFIX_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
+function isValidPrefix(prefix) {
+  return PREFIX_PATTERN.test(prefix);
+}
 function tlpRank(t) {
   const i = TLP_LEVELS.indexOf(t);
   return i < 0 ? 0 : i;
@@ -54,23 +58,259 @@ function tlpRank(t) {
 function lookupFile(prefix, bucket) {
   return `${prefix}_${bucket}.csv`;
 }
-function isDue(p, lastRunAt, now) {
-  if (!p.enabled || p.schedule.mode === "manual")
+var HOUR = 36e5;
+var TICK_SLACK = 5 * 6e4;
+function dailySlot(hourUtc, now) {
+  const d = new Date(now);
+  d.setUTCHours(hourUtc, 0, 0, 0);
+  if (d.getTime() > now)
+    d.setUTCDate(d.getUTCDate() - 1);
+  return d.getTime();
+}
+function isDue(p, st, now) {
+  if (!p.enabled)
     return false;
-  const last2 = lastRunAt ?? 0;
-  const HOUR = 36e5;
+  const last2 = st?.lastRunAt ?? 0;
   switch (p.schedule.mode) {
     case "hourly":
-      return now - last2 >= HOUR - 5 * 6e4;
+      return now - last2 >= HOUR - TICK_SLACK;
     case "every4h":
-      return now - last2 >= 4 * HOUR - 5 * 6e4;
-    case "daily": {
-      const d = new Date(now);
-      return d.getUTCHours() === p.schedule.hourUtc && now - last2 >= 20 * HOUR;
-    }
+      return now - last2 >= 4 * HOUR - TICK_SLACK;
+    case "daily":
+      return (st?.lastScheduledAt ?? last2) < dailySlot(p.schedule.hourUtc, now);
     default:
       return false;
   }
+}
+
+// shared/keys.ts
+var SEARCH_GROUP = "default_search";
+var APP_NAME = "MISP Intel Bridge";
+var PRODUCER = `Cribl ${APP_NAME}`;
+var LOOKUP_TAG = "misp-intel-bridge";
+var K = {
+  sources: "cfg/sources",
+  profiles: "cfg/profiles",
+  hunts: "cfg/hunts",
+  state: (pid) => `state/${pid}`,
+  snapIndex: (pid) => `snap/${pid}/index`,
+  snapChunk: (pid, n) => `snap/${pid}/${n}`,
+  hashChunk: (pid, n) => `snaphash/${pid}/${n}`,
+  runIndex: "runs/index",
+  run: (id) => `runs/${id}`,
+  audit: "audit",
+  /** Stream/Edge lookups saved but not deployed yet (survives Factory reset). */
+  pending: "deploy/pending",
+  /** Short lease so two runs of one profile never overlap. */
+  lock: (pid) => `lock/${pid}`,
+  onboarding: (userKey) => `onboarding/${userKey}`,
+  /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
+  sightings: (sourceId) => `sightings/${sourceId}`
+};
+var RESET_FIXED = [K.sources, K.profiles, K.hunts, K.runIndex, K.audit];
+var RUN_INDEX_MAX = 60;
+
+// shared/kvlimits.ts
+var KV_MAX_VALUE = 100 * 1024;
+var KV_SAFE_VALUE = 90 * 1024;
+var KV_BULK_MAX_ENTRIES = 1e4;
+var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
+function byteLen(s) {
+  return new TextEncoder().encode(s).length;
+}
+function fitList(list, maxBytes = KV_SAFE_VALUE) {
+  let out = list;
+  while (out.length > 1 && byteLen(JSON.stringify(out)) > maxBytes)
+    out = out.slice(0, Math.max(1, Math.floor(out.length * 0.85)));
+  return out;
+}
+function clip(s, max) {
+  if (s == null)
+    return s;
+  return s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
+}
+
+// backend/errors.ts
+var UpstreamError = class extends Error {
+  constructor(message, status = 0) {
+    super(message);
+    this.status = status;
+    this.name = new.target.name;
+  }
+};
+var HttpError = class extends UpstreamError {
+};
+var MispError = class extends UpstreamError {
+};
+var TaxiiError = class extends UpstreamError {
+};
+var FeedError = class extends UpstreamError {
+};
+
+// backend/platform.ts
+var API = "/api/v1";
+function readableBody(body) {
+  const pre = /<pre>([\s\S]*?)<\/pre>/i.exec(body)?.[1];
+  const text = (pre ?? body).replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+  return text.split(" at ")[0].slice(0, 240);
+}
+function errorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+var NOT_SENT = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ERR_APP_BROKER_REQUEST"]);
+var MAYBE_SENT = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ERR_APP_BROKER_RESPONSE"]);
+var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
+var TRANSPORT_RETRIES = 2;
+var TRANSPORT_BACKOFF_MS = 1500;
+var RATE_LIMIT_RETRIES = 3;
+function retryable(code, init) {
+  if (code && NOT_SENT.has(code))
+    return true;
+  const repeatable = init.idempotent || IDEMPOTENT.has((init.method ?? "GET").toUpperCase());
+  return repeatable && (!code || MAYBE_SENT.has(code));
+}
+async function send(path, init) {
+  const { idempotent: _ignored, ...req } = init;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(`${API}${path}`, req);
+    } catch (err) {
+      const code = err?.code;
+      if (attempt < TRANSPORT_RETRIES && retryable(code, init)) {
+        await sleep(TRANSPORT_BACKOFF_MS * (attempt + 1));
+        continue;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${msg}${code ? ` [${code}]` : ""}`, 0);
+    }
+  }
+}
+async function call(path, init = {}) {
+  let res = await send(path, init);
+  for (let attempt = 0; res.status === 429 && attempt < RATE_LIMIT_RETRIES; attempt++) {
+    const ra = Number(res.headers.get("retry-after"));
+    await sleep(Number.isFinite(ra) && ra > 0 ? Math.min(ra, 20) * 1e3 : 3e3 * (attempt + 1));
+    res = await send(path, init);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const hint = res.status === 403 ? " (not allowed by the app policies)" : res.status === 413 ? " (request too large)" : "";
+    throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${res.status}${hint} ${readableBody(body)}`.trim(), res.status);
+  }
+  return res;
+}
+async function getJson(path) {
+  const res = await call(path);
+  return await res.json();
+}
+async function sendJson(method, path, body, opts = {}) {
+  const res = await call(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), idempotent: opts.idempotent });
+  const text = await res.text();
+  return text ? JSON.parse(text) : void 0;
+}
+function kvPath(key) {
+  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
+}
+async function kvGetJson(key, fallback) {
+  try {
+    const res = await call(kvPath(key));
+    const text = await res.text();
+    if (!text)
+      return fallback;
+    return JSON.parse(text);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404)
+      return fallback;
+    throw err;
+  }
+}
+async function kvPutJson(key, value) {
+  await call(kvPath(key), { method: "PUT", headers: { "content-type": "text/plain" }, body: JSON.stringify(value) });
+}
+async function kvDelete(key) {
+  try {
+    await call(kvPath(key), { method: "DELETE" });
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404)
+      return;
+    throw err;
+  }
+}
+async function kvBulkPutJson(entries) {
+  if (!entries.length)
+    return;
+  const items = entries.map((e) => ({ key: e.key, value: JSON.stringify(e.value) }));
+  const sizes = items.map((it) => byteLen(it.value));
+  items.forEach((it, i) => {
+    if (sizes[i] > KV_MAX_VALUE)
+      throw new HttpError(`KV value ${it.key} is ${Math.round(sizes[i] / 1024)} KB, over the ${KV_MAX_VALUE / 1024} KB limit`, 413);
+  });
+  const batches = [];
+  let cur = [];
+  let size = 0;
+  for (const [i, it] of items.entries()) {
+    const n = byteLen(it.key) + sizes[i] + 32;
+    if (cur.length && (cur.length >= KV_BULK_MAX_ENTRIES || size + n > KV_BULK_SAFE_BODY)) {
+      batches.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(it);
+    size += n;
+  }
+  if (cur.length)
+    batches.push(cur);
+  for (const b of batches) {
+    try {
+      await sendJson("POST", "/kvstore/bulk", b);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 404 || err.status === 405)) {
+        for (const e of b)
+          await call(kvPath(e.key), { method: "PUT", headers: { "content-type": "text/plain" }, body: e.value });
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+async function listLookupIds(group) {
+  const r = await getJson(`/m/${encodeURIComponent(group)}/system/lookups`);
+  return new Set((r?.items ?? []).map((i) => i.id));
+}
+async function upsertLookup(group, file, csv, description, existing) {
+  const base = `/m/${encodeURIComponent(group)}/system/lookups`;
+  const up = await call(`${base}?filename=${encodeURIComponent(file)}`, { method: "PUT", headers: { "content-type": "text/csv" }, body: csv });
+  const { filename } = await up.json();
+  const conf = { id: file, fileInfo: { filename }, description, tags: `misp,threat-intel,${LOOKUP_TAG}`, mode: "memory" };
+  const one = `${base}/${encodeURIComponent(file)}`;
+  const exists = existing ? existing.has(file) : await getJson(one).then((r) => (r?.items ?? []).some((i) => i.id === file), (err) => err instanceof HttpError && err.status === 404 ? false : Promise.reject(err));
+  let res;
+  try {
+    res = exists ? await sendJson("PATCH", one, conf, { idempotent: true }) : await sendJson("POST", base, conf);
+  } catch (err) {
+    if (!(err instanceof HttpError && (err.status === 404 || err.status === 409)))
+      throw err;
+    res = exists ? await sendJson("POST", base, conf) : await sendJson("PATCH", one, conf, { idempotent: true });
+  }
+  existing?.add(file);
+  const item = res?.items?.[0];
+  return { version: item?.version, size: item?.size };
+}
+function publishOk(kind, group, file, rows, version) {
+  return { target: `${kind}:${group}`, kind, group, file, rows, ok: true, version, at: Date.now() };
+}
+function publishFail(kind, group, file, rows, message) {
+  return { target: `${kind}:${group}`, kind, group, file, rows, ok: false, message: clip(message, 300), at: Date.now() };
+}
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+// backend/config.ts
+async function loadConfig() {
+  const [sources, profiles] = await Promise.all([kvGetJson(K.sources, []), kvGetJson(K.profiles, [])]);
+  return { sources, profiles };
 }
 
 // shared/normalize.ts
@@ -374,9 +614,10 @@ function curate(attrs, opts) {
         continue;
       }
       let score;
-      const decay = a.decay_score?.length ? Math.max(...a.decay_score.map((d) => d.score)) : void 0;
+      const decays = (a.decay_score ?? []).map((d) => Number(d?.score)).filter(Number.isFinite);
+      const decay = decays.length ? Math.max(...decays) : void 0;
       if (decay !== void 0)
-        score = Math.round(decay);
+        score = Math.round(Math.max(0, Math.min(100, decay)));
       else {
         const base = conf ?? 55;
         const ids = truthy(a.to_ids) ? 15 : 0;
@@ -480,375 +721,83 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   return body;
 }
 
-// shared/demo.ts
-var OBSERVED_SCANNERS = [
-  "64.205.72.85",
-  "64.205.72.182",
-  "86.38.187.252",
-  "185.216.145.177",
-  "193.32.209.247",
-  "69.5.169.203",
-  "31.14.254.82",
-  "194.50.235.142",
-  "193.176.31.158",
-  "5.226.140.104",
-  "81.19.216.76",
-  "45.133.173.130",
-  "89.21.67.184",
-  "89.37.172.151",
-  "195.206.182.194",
-  "5.252.83.160"
-];
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = a + 1831565813 >>> 0;
-    let t = a;
-    t = Math.imul(t ^ t >>> 15, t | 1);
-    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+// shared/deploy.ts
+var PENDING_KEY = K.pending;
+var COMMIT_PREFIX = "MISP Intel Bridge";
+var EMPTY_PENDING = { groups: {} };
+function lookupPaths(group, file) {
+  const base = `groups/${group}/data/lookups/`;
+  const meta = `${file.replace(/\.csv$/i, "")}.yml`;
+  return [`${base}${file}`, `${base}${meta}`];
+}
+function mergePending(prev, group, kind, files, reason, now) {
+  const groups = { ...prev?.groups ?? {} };
+  const cur = groups[group];
+  groups[group] = {
+    kind,
+    files: [.../* @__PURE__ */ new Set([...cur?.files ?? [], ...files])].sort(),
+    reasons: [reason, ...(cur?.reasons ?? []).filter((r) => r !== reason)].slice(0, 10),
+    updatedAt: now
   };
+  return { groups };
 }
-function uuidFrom(rnd) {
-  const h = () => Math.floor(rnd() * 65536).toString(16).padStart(4, "0");
-  return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
+function dropPending(prev, group) {
+  const groups = { ...prev?.groups ?? {} };
+  delete groups[group];
+  return { groups };
 }
-function hex(rnd, len) {
-  let s = "";
-  while (s.length < len)
-    s += Math.floor(rnd() * 16).toString(16);
-  return s;
+function needsCommit(s) {
+  return s.appChanges.length > 0;
 }
-var WORDS = ["secure", "login", "update", "account", "verify", "cloud", "portal", "drive", "docs", "invoice", "billing", "auth", "cdn", "sync", "mail", "support", "office", "files", "share", "service", "online", "access", "id", "pay", "check"];
-var TLDS = ["top", "xyz", "click", "online", "info", "site", "live", "shop", "icu", "buzz", "cyou", "monster"];
-function domain(rnd) {
-  const w = () => WORDS[Math.floor(rnd() * WORDS.length)];
-  const n = Math.floor(rnd() * 900 + 100);
-  return `${w()}-${w()}${n}.${TLDS[Math.floor(rnd() * TLDS.length)]}`;
+function ourUndeployed(s) {
+  return s.undeployed.find((c) => c.ours);
 }
-function ip(rnd) {
-  const firsts = [5, 23, 31, 37, 45, 46, 62, 77, 78, 79, 80, 81, 85, 87, 89, 91, 92, 93, 94, 95, 103, 104, 107, 109, 141, 146, 147, 149, 154, 156, 162, 176, 178, 179, 185, 188, 193, 194, 195, 212, 213, 217];
-  const a = firsts[Math.floor(rnd() * firsts.length)];
-  return `${a}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 253) + 2}`;
-}
-var T = {
-  scan: 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
-  vulnScan: 'misp-galaxy:mitre-attack-pattern="Vulnerability Scanning - T1595.002"',
-  bruteforce: 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
-  phishAttach: 'misp-galaxy:mitre-attack-pattern="Spearphishing Attachment - T1566.001"',
-  phishLink: 'misp-galaxy:mitre-attack-pattern="Spearphishing Link - T1566.002"',
-  web: 'misp-galaxy:mitre-attack-pattern="Web Protocols - T1071.001"',
-  ingress: 'misp-galaxy:mitre-attack-pattern="Ingress Tool Transfer - T1105"',
-  encrypt: 'misp-galaxy:mitre-attack-pattern="Data Encrypted for Impact - T1486"',
-  dos: 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
-  validAccts: 'misp-galaxy:mitre-attack-pattern="Valid Accounts - T1078"'
-};
-function specs() {
-  return [
-    {
-      info: "MS-ISAC Malicious IP addresses (daily feed)",
-      org: "MS-ISAC",
-      tags: ["tlp:green", "source:ms-isac", "feed:malicious-ip", T.scan, T.bruteforce, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 1,
-      lastSeenDays: 0.5,
-      ids: 1,
-      attrs: [{ type: "ip-dst", category: "Network activity", count: 140, gen: (r) => ip(r) }],
-      extra: [
-        ...OBSERVED_SCANNERS.slice(0, 10).map((v) => ({ type: "ip-src", category: "Network activity", value: v })),
-        { type: "ip-dst", category: "Network activity", value: "8.8.8.8" },
-        { type: "ip-dst", category: "Network activity", value: "192.168.10.24" }
-      ]
-    },
-    {
-      info: "MS-ISAC Malicious Domains (daily feed)",
-      org: "MS-ISAC",
-      tags: ["tlp:green", "source:ms-isac", "feed:malicious-domain", T.phishLink, T.web, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 1,
-      lastSeenDays: 0.5,
-      ids: 1,
-      attrs: [{ type: "domain", category: "Network activity", count: 160, gen: (r) => domain(r) }],
-      extra: [
-        { type: "domain", category: "Network activity", value: "login.microsoftonline.com" },
-        { type: "domain", category: "Network activity", value: "www.google.com" },
-        { type: "hostname", category: "Network activity", value: "d3x1abc.cloudfront.net" }
-      ]
-    },
-    {
-      info: "AlienVault OTX reputation: scanners and brute-forcers",
-      org: "AlienVault OTX",
-      tags: ["tlp:clear", "source:alienvault-otx", "feed:reputation", T.scan, T.vulnScan, 'estimative-language:confidence-in-analytic-judgment="low"'],
-      published: true,
-      ageDays: 2,
-      lastSeenDays: 1,
-      ids: 0.85,
-      attrs: [{ type: "ip-src", category: "Network activity", count: 220, gen: (r) => ip(r) }],
-      extra: [...OBSERVED_SCANNERS.slice(6).map((v) => ({ type: "ip-src", category: "Network activity", value: v })), { type: "ip-src", category: "Network activity", value: "1.1.1.1" }]
-    },
-    {
-      info: "Emotet epoch 5 infrastructure: C2, payload URLs and loaders",
-      org: "CIRCL",
-      tags: ["tlp:amber", "malware:emotet", 'misp-galaxy:malpedia="Emotet"', 'misp-galaxy:threat-actor="Mummy Spider"', T.phishAttach, T.web, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 4,
-      lastSeenDays: 2,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst|port", category: "Network activity", count: 24, gen: (r) => `${ip(r)}|${[443, 8080, 7080, 8443][Math.floor(r() * 4)]}` },
-        { type: "url", category: "Payload delivery", count: 30, gen: (r) => `https://${domain(r)}/wp-content/${hex(r, 8)}/` },
-        { type: "sha256", category: "Payload delivery", count: 28, gen: (r) => hex(r, 64) },
-        { type: "filename|md5", category: "Payload delivery", count: 12, gen: (r) => `invoice_${Math.floor(r() * 9e3 + 1e3)}.xlsm|${hex(r, 32)}` }
-      ]
-    },
-    {
-      info: "Phishing kit targeting Microsoft 365 users (AiTM)",
-      org: "CERT-EU",
-      tags: ["tlp:amber", "phishing:aitm", T.phishLink, T.validAccts, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 3,
-      lastSeenDays: 1,
-      ids: 1,
-      attrs: [
-        { type: "url", category: "Network activity", count: 26, gen: (r) => `https://${domain(r)}/common/oauth2/${hex(r, 10)}` },
-        { type: "domain|ip", category: "Network activity", count: 14, gen: (r) => `${domain(r)}|${ip(r)}` },
-        { type: "email-src", category: "Payload delivery", count: 18, gen: (r) => `${WORDS[Math.floor(r() * WORDS.length)]}.${hex(r, 4)}@${domain(r)}` }
-      ]
-    },
-    {
-      info: "LockBit 3.0 affiliate toolkit: hashes and staging domains",
-      org: "CIRCL",
-      tags: ["tlp:amber", "ransomware:lockbit", 'misp-galaxy:ransomware="LockBit"', T.encrypt, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 6,
-      lastSeenDays: 3,
-      ids: 1,
-      attrs: [
-        { type: "sha256", category: "Payload delivery", count: 36, gen: (r) => hex(r, 64) },
-        { type: "sha1", category: "Payload delivery", count: 14, gen: (r) => hex(r, 40) },
-        { type: "domain", category: "Network activity", count: 12, gen: (r) => domain(r) }
-      ],
-      extra: [{ type: "md5", category: "Payload delivery", value: "d41d8cd98f00b204e9800998ecf8427e" }]
-    },
-    {
-      info: "Mirai variant botnet: telnet/SSH brute-force sources",
-      org: "Shadowserver",
-      tags: ["tlp:green", "malware:mirai", 'misp-galaxy:malpedia="Mirai"', T.bruteforce, T.dos, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 2,
-      lastSeenDays: 0.3,
-      ids: 1,
-      attrs: [{ type: "ip-src", category: "Network activity", count: 120, gen: (r) => ip(r) }],
-      extra: OBSERVED_SCANNERS.slice(10, 14).map((v) => ({ type: "ip-src", category: "Network activity", value: v }))
-    },
-    {
-      info: "APT29 cloud credential theft infrastructure (restricted)",
-      org: "Partner CERT",
-      tags: ["tlp:red", 'misp-galaxy:threat-actor="APT29"', T.validAccts, T.web, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 5,
-      lastSeenDays: 2,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst", category: "Network activity", count: 12, gen: (r) => ip(r) },
-        { type: "domain", category: "Network activity", count: 10, gen: (r) => domain(r) }
-      ]
-    },
-    {
-      info: "QakBot takedown leftovers (2024 campaign, historic)",
-      org: "CIRCL",
-      tags: ["tlp:green", "malware:qakbot", 'misp-galaxy:malpedia="QakBot"', T.web],
-      published: true,
-      ageDays: 420,
-      lastSeenDays: 400,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst", category: "Network activity", count: 40, gen: (r) => ip(r) },
-        { type: "url", category: "Network activity", count: 20, gen: (r) => `http://${domain(r)}/${hex(r, 6)}.php` }
-      ]
-    },
-    {
-      info: "Analyst draft: suspicious OAuth consent apps (unpublished)",
-      org: "Internal SOC",
-      tags: ["tlp:amber", 'workflow:state="draft"'],
-      published: false,
-      ageDays: 0.2,
-      lastSeenDays: 0.1,
-      ids: 1,
-      attrs: [{ type: "domain", category: "Network activity", count: 8, gen: (r) => domain(r) }]
-    }
-  ];
-}
-var cache = null;
-function demoCorpus(now) {
-  const day = Math.floor(now / 864e5);
-  if (cache && cache.day === day)
-    return cache;
-  const DAY = 864e5;
-  const attrs = [];
-  const events = [];
-  const all = specs();
-  all.push({
-    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
-    org: "Shadowserver",
-    tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
-    published: true,
-    ageDays: 0.1,
-    lastSeenDays: 0.05,
-    ids: 1,
-    attrs: [{ type: "ip-src", category: "Network activity", count: 30, gen: (r) => ip(r) }]
-  });
-  all.forEach((s, ei) => {
-    const isDaily = ei === all.length - 1;
-    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
-    const evUuid = uuidFrom(rnd);
-    const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
-    const lastSeen = now - s.lastSeenDays * DAY;
-    const firstSeen = now - (s.ageDays + 10) * DAY;
-    const ev = { uuid: evUuid, info: s.info, published: s.published, publish_timestamp: publishTs, Orgc: { name: s.org } };
-    const before = attrs.length;
-    const push = (type, category, value, toIds, extraTags = []) => {
-      const ar = mulberry32(Math.floor(rnd() * 1e9));
-      attrs.push({
-        uuid: uuidFrom(ar),
-        type,
-        category,
-        value,
-        to_ids: toIds,
-        timestamp: String(Math.floor((lastSeen - ar() * DAY * 0.5) / 1e3)),
-        first_seen: new Date(firstSeen + ar() * DAY * 3).toISOString(),
-        last_seen: new Date(lastSeen - ar() * DAY * 0.4).toISOString(),
-        Event: ev,
-        Tag: [...s.tags, ...extraTags].map((name) => ({ name }))
-      });
-    };
-    for (const a of s.attrs)
-      for (let i = 0; i < a.count; i++)
-        push(a.type, a.category, a.gen(rnd, i), rnd() < s.ids);
-    for (const x of s.extra ?? [])
-      push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
-    events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
-  });
-  cache = { day, attrs, events };
-  return cache;
-}
-function asList(v) {
-  if (v === void 0 || v === null)
+function othersIncluded(s) {
+  if (needsCommit(s))
+    return s.undeployed.filter((c) => !c.ours);
+  const target = ourUndeployed(s);
+  if (!target)
     return [];
-  return Array.isArray(v) ? v.map(String) : [String(v)];
+  const at = s.undeployed.indexOf(target);
+  return s.undeployed.slice(at + 1).filter((c) => !c.ours);
 }
-function demoRestSearch(body, now) {
-  const { attrs } = demoCorpus(now);
-  const types = new Set(asList(body.type));
-  const tags = body.tags ?? {};
-  const or = (tags.OR ?? []).map((t) => t.toLowerCase());
-  const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
-  const pubCut = Number(body.publish_timestamp ?? 0);
-  let rows = attrs.filter((a) => {
-    if (types.size && !types.has(a.type))
-      return false;
-    if (body.published === true && !a.Event?.published)
-      return false;
-    if (body.to_ids === true && !a.to_ids)
-      return false;
-    if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
-      return false;
-    const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
-    if (or.length && !or.some((t) => tn.includes(t)))
-      return false;
-    if (not.length && not.some((t) => tn.includes(t)))
-      return false;
-    return true;
-  });
-  if (body.includeWarninglistHits) {
-    rows = rows.map((a) => {
-      for (const p of explode(a.type, a.value)) {
-        const wl = warninglistHit(p.bucket, p.indicator);
-        if (wl)
-          return { ...a, warnings: [{ warninglist_name: wl }] };
-      }
-      return a;
-    });
-  }
-  const limit = Number(body.limit ?? 0);
-  const page = Number(body.page ?? 1);
-  if (limit > 0)
-    rows = rows.slice((page - 1) * limit, page * limit);
-  return { response: { Attribute: rows } };
+function stateOf(f) {
+  const code = `${f.index ?? ""}${f.working_dir ?? ""}`;
+  if (code.includes("?") || code.includes("A"))
+    return "added";
+  if (code.includes("D"))
+    return "deleted";
+  if (code.includes("R"))
+    return "renamed";
+  if (code.includes("M"))
+    return "modified";
+  return "changed";
 }
-
-// backend/neterr.ts
-function netReason(err) {
-  if (!(err instanceof Error))
-    return String(err);
-  const e = err;
-  const code = e.code ?? e.cause?.code ?? "";
-  switch (code) {
-    case "ERR_APP_BROKER_REDIRECT":
-      return "the server answered with a redirect, and the Cribl app platform does not follow redirects; use the final URL";
-    case "ERR_APP_BROKER_ENCODING":
-      return "the server sent a compressed response, which the Cribl app platform does not accept";
-    case "ERR_APP_BROKER_TLS":
-      return "TLS handshake or certificate check failed";
-    case "ENOTFOUND":
-    case "EAI_AGAIN":
-      return "host name could not be resolved";
-    case "ECONNREFUSED":
-      return "connection refused";
-    case "ECONNRESET":
-      return "connection reset by the server";
-    case "ETIMEDOUT":
-      return "timed out";
-    default:
-      return code ? `${e.message}, ${code}${e.syscall ? ` ${e.syscall}` : ""}` : e.message;
+function analyzeGroup(group, kind, files, status, info, record) {
+  const out = { group, kind, workerCount: info?.workerCount, appChanges: [], otherChanges: [], undeployed: [], record, deployedVersion: info?.configVersion };
+  const owner = /* @__PURE__ */ new Map();
+  for (const f of files)
+    for (const p of lookupPaths(group, f))
+      owner.set(p, f);
+  for (const f of status) {
+    const lookup = owner.get(f.path);
+    const change = { path: f.path, lookup: lookup ?? "", state: stateOf(f) };
+    if (lookup)
+      out.appChanges.push(change);
+    else
+      out.otherChanges.push(change);
   }
+  const deployed = (info?.configVersion ?? "").split("-")[0];
+  for (const c of info?.git?.log ?? []) {
+    if (deployed && c.hash.startsWith(deployed))
+      break;
+    out.undeployed.push({ hash: c.hash, date: c.date ?? "", message: c.message ?? "", author: c.author_name ?? "", ours: (c.message ?? "").startsWith(COMMIT_PREFIX) });
+  }
+  out.undeployed = out.undeployed.slice(0, 50);
+  return out;
 }
-
-// backend/misp.ts
-var HEADERS = { accept: "application/json", "content-type": "application/json" };
-var MispError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
-function explain(status, body) {
-  if (status === 403)
-    return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
-  if (status === 404)
-    return "MISP route not found (404). Check the base URL.";
-  if (status === 405)
-    return `MISP rejected the request (405): ${body.slice(0, 200)}`;
-  if (status === 429)
-    return "MISP rate limit reached (429). The next run will retry.";
-  if (status === 0)
-    return "Could not reach MISP. Is the host authorized in App Settings > External API Access, and is it reachable from Cribl.Cloud?";
-  return `MISP returned ${status}: ${body.slice(0, 200)}`;
-}
-async function mispFetch(src, path, init = {}) {
-  if (!src.url)
-    throw new MispError("Source has no URL", 400);
-  let res;
-  try {
-    res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
-  } catch (err) {
-    throw new MispError(`${explain(0, "")} (${netReason(err)})`, 0);
-  }
-  const text = await res.text();
-  if (!res.ok)
-    throw new MispError(explain(res.status, text), res.status);
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new MispError("MISP returned non-JSON. Is the URL the MISP base URL?", res.status);
-  }
-}
-async function searchAttributes(src, body, now) {
-  const data = src.kind === "demo" ? demoRestSearch(body, now) : await mispFetch(src, "/attributes/restSearch", { method: "POST", body: JSON.stringify(body) });
-  const r = data?.response;
-  if (Array.isArray(r))
-    return r;
-  return r?.Attribute ?? [];
+function isAutoDeploy(p, group) {
+  return (p.targets.autoDeploy ?? []).includes(group) && (p.targets.stream.includes(group) || p.targets.edge.includes(group));
 }
 
 // shared/stix.ts
@@ -1254,6 +1203,10 @@ function mispMeta(labels) {
   }
   return out;
 }
+function stixTime(t) {
+  const ms = typeof t === "string" ? Date.parse(t) : NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
 function stixToAttributes(objects, now) {
   const byId = /* @__PURE__ */ new Map();
   const byType = {};
@@ -1262,7 +1215,7 @@ function stixToAttributes(objects, now) {
       continue;
     byType[o.type] = (byType[o.type] ?? 0) + 1;
     const prev = byId.get(o.id);
-    if (!prev || String(o.modified ?? "") >= String(prev.modified ?? ""))
+    if (!prev || stixTime(o.modified) >= stixTime(prev.modified))
       byId.set(o.id, o);
   }
   const all = [...byId.values()];
@@ -1426,7 +1379,7 @@ function scoItems(sco2, resolve) {
       return Object.entries(sco2.hashes ?? {}).map(([k, h]) => ({ t: HASH_TYPES[k.toLowerCase()], h })).filter((x) => x.t && typeof x.h === "string").map((x) => ({ type: x.t, value: x.h.toLowerCase() }));
     case "network-traffic": {
       const dst = resolve(sco2.dst_ref);
-      return dst ? scoItems(dst, resolve).map((i) => i.type === "ip-dst" ? i : i) : [];
+      return dst ? scoItems(dst, resolve) : [];
     }
     default:
       return [];
@@ -1571,6 +1524,371 @@ function iocsToStixObjects(iocs, opts) {
     indicators.push(obj);
   }
   return [identity, ...[...usedTlp].map(tlpMarking), ...indicators];
+}
+
+// shared/demo.ts
+var OBSERVED_SCANNERS = [
+  "64.205.72.85",
+  "64.205.72.182",
+  "86.38.187.252",
+  "185.216.145.177",
+  "193.32.209.247",
+  "69.5.169.203",
+  "31.14.254.82",
+  "194.50.235.142",
+  "193.176.31.158",
+  "5.226.140.104",
+  "81.19.216.76",
+  "45.133.173.130",
+  "89.21.67.184",
+  "89.37.172.151",
+  "195.206.182.194",
+  "5.252.83.160"
+];
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = a + 1831565813 >>> 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function uuidFrom(rnd) {
+  const h = () => Math.floor(rnd() * 65536).toString(16).padStart(4, "0");
+  return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
+}
+function hex(rnd, len) {
+  let s = "";
+  while (s.length < len)
+    s += Math.floor(rnd() * 16).toString(16);
+  return s;
+}
+var WORDS = ["secure", "login", "update", "account", "verify", "cloud", "portal", "drive", "docs", "invoice", "billing", "auth", "cdn", "sync", "mail", "support", "office", "files", "share", "service", "online", "access", "id", "pay", "check"];
+var TLDS = ["top", "xyz", "click", "online", "info", "site", "live", "shop", "icu", "buzz", "cyou", "monster"];
+function domain(rnd) {
+  const w = () => WORDS[Math.floor(rnd() * WORDS.length)];
+  const n = Math.floor(rnd() * 900 + 100);
+  return `${w()}-${w()}${n}.${TLDS[Math.floor(rnd() * TLDS.length)]}`;
+}
+function ip(rnd) {
+  const firsts = [5, 23, 31, 37, 45, 46, 62, 77, 78, 79, 80, 81, 85, 87, 89, 91, 92, 93, 94, 95, 103, 104, 107, 109, 141, 146, 147, 149, 154, 156, 162, 176, 178, 179, 185, 188, 193, 194, 195, 212, 213, 217];
+  const a = firsts[Math.floor(rnd() * firsts.length)];
+  return `${a}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 253) + 2}`;
+}
+var T = {
+  scan: 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
+  vulnScan: 'misp-galaxy:mitre-attack-pattern="Vulnerability Scanning - T1595.002"',
+  bruteforce: 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
+  phishAttach: 'misp-galaxy:mitre-attack-pattern="Spearphishing Attachment - T1566.001"',
+  phishLink: 'misp-galaxy:mitre-attack-pattern="Spearphishing Link - T1566.002"',
+  web: 'misp-galaxy:mitre-attack-pattern="Web Protocols - T1071.001"',
+  ingress: 'misp-galaxy:mitre-attack-pattern="Ingress Tool Transfer - T1105"',
+  encrypt: 'misp-galaxy:mitre-attack-pattern="Data Encrypted for Impact - T1486"',
+  dos: 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
+  validAccts: 'misp-galaxy:mitre-attack-pattern="Valid Accounts - T1078"'
+};
+function specs() {
+  return [
+    {
+      info: "MS-ISAC Malicious IP addresses (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-ip", T.scan, T.bruteforce, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "ip-dst", category: "Network activity", count: 140, gen: (r) => ip(r) }],
+      extra: [
+        ...OBSERVED_SCANNERS.slice(0, 10).map((v) => ({ type: "ip-src", category: "Network activity", value: v })),
+        { type: "ip-dst", category: "Network activity", value: "8.8.8.8" },
+        { type: "ip-dst", category: "Network activity", value: "192.168.10.24" }
+      ]
+    },
+    {
+      info: "MS-ISAC Malicious Domains (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-domain", T.phishLink, T.web, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 160, gen: (r) => domain(r) }],
+      extra: [
+        { type: "domain", category: "Network activity", value: "login.microsoftonline.com" },
+        { type: "domain", category: "Network activity", value: "www.google.com" },
+        { type: "hostname", category: "Network activity", value: "d3x1abc.cloudfront.net" }
+      ]
+    },
+    {
+      info: "AlienVault OTX reputation: scanners and brute-forcers",
+      org: "AlienVault OTX",
+      tags: ["tlp:clear", "source:alienvault-otx", "feed:reputation", T.scan, T.vulnScan, 'estimative-language:confidence-in-analytic-judgment="low"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 1,
+      ids: 0.85,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 220, gen: (r) => ip(r) }],
+      extra: [...OBSERVED_SCANNERS.slice(6).map((v) => ({ type: "ip-src", category: "Network activity", value: v })), { type: "ip-src", category: "Network activity", value: "1.1.1.1" }]
+    },
+    {
+      info: "Emotet epoch 5 infrastructure: C2, payload URLs and loaders",
+      org: "CIRCL",
+      tags: ["tlp:amber", "malware:emotet", 'misp-galaxy:malpedia="Emotet"', 'misp-galaxy:threat-actor="Mummy Spider"', T.phishAttach, T.web, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 4,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst|port", category: "Network activity", count: 24, gen: (r) => `${ip(r)}|${[443, 8080, 7080, 8443][Math.floor(r() * 4)]}` },
+        { type: "url", category: "Payload delivery", count: 30, gen: (r) => `https://${domain(r)}/wp-content/${hex(r, 8)}/` },
+        { type: "sha256", category: "Payload delivery", count: 28, gen: (r) => hex(r, 64) },
+        { type: "filename|md5", category: "Payload delivery", count: 12, gen: (r) => `invoice_${Math.floor(r() * 9e3 + 1e3)}.xlsm|${hex(r, 32)}` }
+      ]
+    },
+    {
+      info: "Phishing kit targeting Microsoft 365 users (AiTM)",
+      org: "CERT-EU",
+      tags: ["tlp:amber", "phishing:aitm", T.phishLink, T.validAccts, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 3,
+      lastSeenDays: 1,
+      ids: 1,
+      attrs: [
+        { type: "url", category: "Network activity", count: 26, gen: (r) => `https://${domain(r)}/common/oauth2/${hex(r, 10)}` },
+        { type: "domain|ip", category: "Network activity", count: 14, gen: (r) => `${domain(r)}|${ip(r)}` },
+        { type: "email-src", category: "Payload delivery", count: 18, gen: (r) => `${WORDS[Math.floor(r() * WORDS.length)]}.${hex(r, 4)}@${domain(r)}` }
+      ]
+    },
+    {
+      info: "LockBit 3.0 affiliate toolkit: hashes and staging domains",
+      org: "CIRCL",
+      tags: ["tlp:amber", "ransomware:lockbit", 'misp-galaxy:ransomware="LockBit"', T.encrypt, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 6,
+      lastSeenDays: 3,
+      ids: 1,
+      attrs: [
+        { type: "sha256", category: "Payload delivery", count: 36, gen: (r) => hex(r, 64) },
+        { type: "sha1", category: "Payload delivery", count: 14, gen: (r) => hex(r, 40) },
+        { type: "domain", category: "Network activity", count: 12, gen: (r) => domain(r) }
+      ],
+      extra: [{ type: "md5", category: "Payload delivery", value: "d41d8cd98f00b204e9800998ecf8427e" }]
+    },
+    {
+      info: "Mirai variant botnet: telnet/SSH brute-force sources",
+      org: "Shadowserver",
+      tags: ["tlp:green", "malware:mirai", 'misp-galaxy:malpedia="Mirai"', T.bruteforce, T.dos, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 0.3,
+      ids: 1,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 120, gen: (r) => ip(r) }],
+      extra: OBSERVED_SCANNERS.slice(10, 14).map((v) => ({ type: "ip-src", category: "Network activity", value: v }))
+    },
+    {
+      info: "APT29 cloud credential theft infrastructure (restricted)",
+      org: "Partner CERT",
+      tags: ["tlp:red", 'misp-galaxy:threat-actor="APT29"', T.validAccts, T.web, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 5,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 12, gen: (r) => ip(r) },
+        { type: "domain", category: "Network activity", count: 10, gen: (r) => domain(r) }
+      ]
+    },
+    {
+      info: "QakBot takedown leftovers (2024 campaign, historic)",
+      org: "CIRCL",
+      tags: ["tlp:green", "malware:qakbot", 'misp-galaxy:malpedia="QakBot"', T.web],
+      published: true,
+      ageDays: 420,
+      lastSeenDays: 400,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 40, gen: (r) => ip(r) },
+        { type: "url", category: "Network activity", count: 20, gen: (r) => `http://${domain(r)}/${hex(r, 6)}.php` }
+      ]
+    },
+    {
+      info: "Analyst draft: suspicious OAuth consent apps (unpublished)",
+      org: "Internal SOC",
+      tags: ["tlp:amber", 'workflow:state="draft"'],
+      published: false,
+      ageDays: 0.2,
+      lastSeenDays: 0.1,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 8, gen: (r) => domain(r) }]
+    }
+  ];
+}
+var cache = null;
+function demoCorpus(now) {
+  const day = Math.floor(now / 864e5);
+  if (cache && cache.day === day)
+    return cache;
+  const DAY = 864e5;
+  const attrs = [];
+  const events = [];
+  const all = specs();
+  all.push({
+    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
+    org: "Shadowserver",
+    tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
+    published: true,
+    ageDays: 0.1,
+    lastSeenDays: 0.05,
+    ids: 1,
+    attrs: [{ type: "ip-src", category: "Network activity", count: 30, gen: (r) => ip(r) }]
+  });
+  all.forEach((s, ei) => {
+    const isDaily = ei === all.length - 1;
+    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
+    const evUuid = uuidFrom(rnd);
+    const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
+    const lastSeen = now - s.lastSeenDays * DAY;
+    const firstSeen = now - (s.ageDays + 10) * DAY;
+    const ev = { uuid: evUuid, info: s.info, published: s.published, publish_timestamp: publishTs, Orgc: { name: s.org } };
+    const before = attrs.length;
+    const push = (type, category, value, toIds, extraTags = []) => {
+      const ar = mulberry32(Math.floor(rnd() * 1e9));
+      attrs.push({
+        uuid: uuidFrom(ar),
+        type,
+        category,
+        value,
+        to_ids: toIds,
+        timestamp: String(Math.floor((lastSeen - ar() * DAY * 0.5) / 1e3)),
+        first_seen: new Date(firstSeen + ar() * DAY * 3).toISOString(),
+        last_seen: new Date(lastSeen - ar() * DAY * 0.4).toISOString(),
+        Event: ev,
+        Tag: [...s.tags, ...extraTags].map((name) => ({ name }))
+      });
+    };
+    for (const a of s.attrs)
+      for (let i = 0; i < a.count; i++)
+        push(a.type, a.category, a.gen(rnd, i), rnd() < s.ids);
+    for (const x of s.extra ?? [])
+      push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
+    events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
+  });
+  cache = { day, attrs, events };
+  return cache;
+}
+function asList(v) {
+  if (v === void 0 || v === null)
+    return [];
+  return Array.isArray(v) ? v.map(String) : [String(v)];
+}
+function demoRestSearch(body, now) {
+  const { attrs } = demoCorpus(now);
+  const types = new Set(asList(body.type));
+  const tags = body.tags ?? {};
+  const or = (tags.OR ?? []).map((t) => t.toLowerCase());
+  const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
+  const pubCut = Number(body.publish_timestamp ?? 0);
+  let rows = attrs.filter((a) => {
+    if (types.size && !types.has(a.type))
+      return false;
+    if (body.published === true && !a.Event?.published)
+      return false;
+    if (body.to_ids === true && !a.to_ids)
+      return false;
+    if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
+    if (or.length && !or.some((t) => tn.includes(t)))
+      return false;
+    if (not.length && not.some((t) => tn.includes(t)))
+      return false;
+    return true;
+  });
+  if (body.includeWarninglistHits) {
+    rows = rows.map((a) => {
+      for (const p of explode(a.type, a.value)) {
+        const wl = warninglistHit(p.bucket, p.indicator);
+        if (wl)
+          return { ...a, warnings: [{ warninglist_name: wl }] };
+      }
+      return a;
+    });
+  }
+  const limit = Number(body.limit ?? 0);
+  const page = Number(body.page ?? 1);
+  if (limit > 0)
+    rows = rows.slice((page - 1) * limit, page * limit);
+  return { response: { Attribute: rows } };
+}
+
+// backend/neterr.ts
+function netReason(err) {
+  if (!(err instanceof Error))
+    return String(err);
+  const e = err;
+  const code = e.code ?? e.cause?.code ?? "";
+  switch (code) {
+    case "ERR_APP_BROKER_REDIRECT":
+      return "the server answered with a redirect, and the Cribl app platform does not follow redirects; use the final URL";
+    case "ERR_APP_BROKER_ENCODING":
+      return "the server sent a compressed response, which the Cribl app platform does not accept";
+    case "ERR_APP_BROKER_TLS":
+      return "TLS handshake or certificate check failed";
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "host name could not be resolved";
+    case "ECONNREFUSED":
+      return "connection refused";
+    case "ECONNRESET":
+      return "connection reset by the server";
+    case "ETIMEDOUT":
+      return "timed out";
+    default:
+      return code ? `${e.message}, ${code}${e.syscall ? ` ${e.syscall}` : ""}` : e.message;
+  }
+}
+
+// backend/misp.ts
+var HEADERS = { accept: "application/json", "content-type": "application/json" };
+function explain(status, body) {
+  if (status === 403)
+    return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
+  if (status === 404)
+    return "MISP route not found (404). Check the base URL.";
+  if (status === 405)
+    return `MISP rejected the request (405): ${body.slice(0, 200)}`;
+  if (status === 429)
+    return "MISP rate limit reached (429). The next run will retry.";
+  if (status === 0)
+    return "Could not reach MISP. Is the host authorized in App Settings > External API Access, and is it reachable from Cribl.Cloud?";
+  return `MISP returned ${status}: ${body.slice(0, 200)}`;
+}
+async function mispFetch(src, path, init = {}) {
+  if (!src.url)
+    throw new MispError("Source has no URL", 400);
+  let res;
+  try {
+    res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
+  } catch (err) {
+    throw new MispError(`${explain(0, "")} (${netReason(err)})`, 0);
+  }
+  const text = await res.text();
+  if (!res.ok)
+    throw new MispError(explain(res.status, text), res.status);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new MispError("MISP returned non-JSON. Is the URL the MISP base URL?", res.status);
+  }
+}
+async function searchAttributes(src, body, now) {
+  const data = src.kind === "demo" ? demoRestSearch(body, now) : await mispFetch(src, "/attributes/restSearch", { method: "POST", body: JSON.stringify(body) });
+  const r = data?.response;
+  if (Array.isArray(r))
+    return r;
+  return r?.Attribute ?? [];
 }
 
 // shared/demoTaxii.ts
@@ -1841,12 +2159,6 @@ function demoStixBundle(now) {
 // backend/taxii.ts
 var ACCEPT_21 = "application/taxii+json;version=2.1";
 var STIX_20 = "application/vnd.oasis.stix+json; version=2.0";
-var TaxiiError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
 function explain2(status, body, what) {
   if (status === 401 || status === 403)
     return `${what} refused the request (${status}). Check the credentials and that this account can read the collection.`;
@@ -1913,7 +2225,7 @@ async function fetchStixObjects(src, opts) {
     let start = 0;
     for (; pages < opts.maxPages; pages++) {
       if (Date.now() > opts.deadline)
-        return { objects, pages, complete: false };
+        return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
       const q = opts.addedAfter ? `?added_after=${encodeURIComponent(opts.addedAfter)}` : "";
       const r = await tfetch(`${objectsUrl}${q}`, { accept: STIX_20, headers: { range: `items ${start}-${start + limit - 1}` } });
       const got = objectsFromJson(r.data);
@@ -1925,13 +2237,13 @@ async function fetchStixObjects(src, opts) {
         return { objects, pages: pages + 1, complete: true };
       await pause(400);
     }
-    return { objects, pages, complete: false };
+    return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
   }
   let next;
   let addedAfter = opts.addedAfter;
   for (; pages < opts.maxPages; pages++) {
     if (Date.now() > opts.deadline)
-      return { objects, pages, complete: false };
+      return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
     const params = new URLSearchParams({ limit: String(limit) });
     if (addedAfter)
       params.set("added_after", addedAfter);
@@ -1947,13 +2259,13 @@ async function fetchStixObjects(src, opts) {
     else {
       const last2 = r.headers.get("x-taxii-date-added-last");
       if (!last2 || last2 === addedAfter)
-        return { objects, pages: pages + 1, complete: true };
+        return { objects, pages: pages + 1, complete: false, reason: "The server reported more objects but gave no next page or a later X-TAXII-Date-Added-Last, so paging could not continue." };
       addedAfter = last2;
       next = void 0;
     }
     await pause(300);
   }
-  return { objects, pages, complete: false };
+  return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
 }
 async function pushObjects(src, objects, log) {
   const totals = { success: 0, failure: 0, pending: 0 };
@@ -2217,8 +2529,6 @@ async function pace() {
     await new Promise((r) => setTimeout(r, wait));
   last = Date.now();
 }
-var FeedError = class extends Error {
-};
 function explain3(status, body, preset) {
   const who = `${preset.name} (${preset.provider})`;
   if (status === 0)
@@ -2244,7 +2554,7 @@ async function get(url, preset, init = {}) {
     throw new FeedError(explain3(res.status, text, preset));
   return text;
 }
-async function getJson(url, preset, init = {}) {
+async function getJson2(url, preset, init = {}) {
   const text = await get(url, preset, { ...init, headers: { accept: "application/json", ...init.headers ?? {} } });
   try {
     return JSON.parse(text);
@@ -2283,24 +2593,24 @@ async function readOne(p, src, o) {
     }
     case "feodo": {
       requests++;
-      const r = toAttributes(p, parseFeodo(await getJson(p.urls[0], p)), { now: o.now });
+      const r = toAttributes(p, parseFeodo(await getJson2(p.urls[0], p)), { now: o.now });
       return stat(r.attrs, r.truncated);
     }
     case "urlhaus": {
       requests++;
-      const r = toAttributes(p, parseUrlhaus(await getJson(p.urls[0], p)), { now: o.now });
+      const r = toAttributes(p, parseUrlhaus(await getJson2(p.urls[0], p)), { now: o.now });
       return stat(r.attrs, r.truncated);
     }
     case "threatfox": {
       requests++;
       const days = o.cutoff ? Math.max(1, Math.min(7, Math.ceil((o.now / 1e3 - o.cutoff) / 86400))) : 7;
-      const data = await getJson(p.urls[0], p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "get_iocs", days }) });
+      const data = await getJson2(p.urls[0], p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "get_iocs", days }) });
       const r = toAttributes(p, parseThreatfox(data), { now: o.now });
       return stat(r.attrs, r.truncated);
     }
     case "malwarebazaar": {
       requests++;
-      const data = await getJson(p.urls[0], p, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "query=get_recent&selector=time" });
+      const data = await getJson2(p.urls[0], p, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "query=get_recent&selector=time" });
       const r = toAttributes(p, parseMalwareBazaar(data), { now: o.now });
       return stat(r.attrs, r.truncated);
     }
@@ -2308,7 +2618,7 @@ async function readOne(p, src, o) {
       const base = p.urls[0];
       requests++;
       const max = o.maxEvents ?? src.feeds?.maxEvents ?? 40;
-      const events = pickManifest(await getJson(`${base}manifest.json`, p), o.cutoff, max);
+      const events = pickManifest(await getJson2(`${base}manifest.json`, p), o.cutoff, max);
       const attrs = [];
       for (const e of events) {
         if (Date.now() + 5e3 > o.deadline) {
@@ -2319,7 +2629,7 @@ async function readOne(p, src, o) {
           throw new FeedError(`Time budget reached while reading ${p.name} (${attrs.length} attributes from ${requests - 1} event(s)); lookups were left unchanged. Lower "events per run".`);
         }
         requests++;
-        attrs.push(...parseMispFeedEvent(await getJson(`${base}${e.uuid}.json`, p), p));
+        attrs.push(...parseMispFeedEvent(await getJson2(`${base}${e.uuid}.json`, p), p));
       }
       o.log?.(`${p.name}: ${events.length} event(s) changed in the window, read ${requests - 1}`);
       return stat(attrs);
@@ -2358,258 +2668,12 @@ async function fetchFeeds(src, o) {
   return { attrs, stats };
 }
 
-// shared/deploy.ts
-var PENDING_KEY = "deploy/pending";
-var COMMIT_PREFIX = "MISP Intel Bridge";
-var EMPTY_PENDING = { groups: {} };
-function lookupPaths(group, file) {
-  const base = `groups/${group}/data/lookups/`;
-  const meta = `${file.replace(/\.csv$/i, "")}.yml`;
-  return [`${base}${file}`, `${base}${meta}`];
-}
-function mergePending(prev, group, kind, files, reason, now) {
-  const groups = { ...prev?.groups ?? {} };
-  const cur = groups[group];
-  groups[group] = {
-    kind,
-    files: [.../* @__PURE__ */ new Set([...cur?.files ?? [], ...files])].sort(),
-    reasons: [reason, ...(cur?.reasons ?? []).filter((r) => r !== reason)].slice(0, 10),
-    updatedAt: now
-  };
-  return { groups };
-}
-function dropPending(prev, group) {
-  const groups = { ...prev?.groups ?? {} };
-  delete groups[group];
-  return { groups };
-}
-function needsCommit(s) {
-  return s.appChanges.length > 0;
-}
-function ourUndeployed(s) {
-  return s.undeployed.find((c) => c.ours);
-}
-function othersIncluded(s) {
-  if (needsCommit(s))
-    return s.undeployed.filter((c) => !c.ours);
-  const target = ourUndeployed(s);
-  if (!target)
-    return [];
-  const at = s.undeployed.indexOf(target);
-  return s.undeployed.slice(at + 1).filter((c) => !c.ours);
-}
-function stateOf(f) {
-  const code = `${f.index ?? ""}${f.working_dir ?? ""}`;
-  if (code.includes("?") || code.includes("A"))
-    return "added";
-  if (code.includes("D"))
-    return "deleted";
-  if (code.includes("R"))
-    return "renamed";
-  if (code.includes("M"))
-    return "modified";
-  return "changed";
-}
-function analyzeGroup(group, kind, files, status, info, record) {
-  const out = { group, kind, workerCount: info?.workerCount, appChanges: [], otherChanges: [], undeployed: [], record, deployedVersion: info?.configVersion };
-  const owner = /* @__PURE__ */ new Map();
-  for (const f of files)
-    for (const p of lookupPaths(group, f))
-      owner.set(p, f);
-  for (const f of status) {
-    const lookup = owner.get(f.path);
-    const change = { path: f.path, lookup: lookup ?? "", state: stateOf(f) };
-    if (lookup)
-      out.appChanges.push(change);
-    else
-      out.otherChanges.push(change);
-  }
-  const deployed = (info?.configVersion ?? "").split("-")[0];
-  for (const c of info?.git?.log ?? []) {
-    if (deployed && c.hash.startsWith(deployed))
-      break;
-    out.undeployed.push({ hash: c.hash, date: c.date ?? "", message: c.message ?? "", author: c.author_name ?? "", ours: (c.message ?? "").startsWith(COMMIT_PREFIX) });
-  }
-  out.undeployed = out.undeployed.slice(0, 50);
-  return out;
-}
-function isAutoDeploy(p, group) {
-  return (p.targets.autoDeploy ?? []).includes(group) && (p.targets.stream.includes(group) || p.targets.edge.includes(group));
-}
-
-// shared/kvlimits.ts
-var KV_MAX_VALUE = 100 * 1024;
-var KV_SAFE_VALUE = 90 * 1024;
-var KV_BULK_MAX_ENTRIES = 1e4;
-var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
-function byteLen(s) {
-  return new TextEncoder().encode(s).length;
-}
-function fitList(list, maxBytes = KV_SAFE_VALUE) {
-  let out = list;
-  while (out.length > 1 && byteLen(JSON.stringify(out)) > maxBytes)
-    out = out.slice(0, Math.max(1, Math.floor(out.length * 0.85)));
-  return out;
-}
-function clip(s, max) {
-  if (s == null)
-    return s;
-  return s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
-}
-
-// backend/platform.ts
-var API = "/api/v1";
-var HttpError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
-function readableBody(body) {
-  const pre = /<pre>([\s\S]*?)<\/pre>/i.exec(body)?.[1];
-  const text = (pre ?? body).replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-  return text.split(" at ")[0].slice(0, 240);
-}
-var TRANSIENT = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ERR_APP_BROKER_REQUEST", "ERR_APP_BROKER_RESPONSE"]);
-async function send(path, init) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await fetch(`${API}${path}`, init);
-    } catch (err) {
-      const code = err?.code;
-      if (attempt < 2 && (!code || TRANSIENT.has(code))) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-        continue;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${msg}${code ? ` [${code}]` : ""}`, 0);
-    }
-  }
-}
-async function call(path, init = {}) {
-  let res = await send(path, init);
-  for (let attempt = 0; res.status === 429 && attempt < 3; attempt++) {
-    const ra = Number(res.headers.get("retry-after"));
-    await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 20) * 1e3 : 3e3 * (attempt + 1)));
-    res = await send(path, init);
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const hint = res.status === 403 ? " (not allowed by the app policies)" : res.status === 413 ? " (request too large)" : "";
-    throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${res.status}${hint} ${readableBody(body)}`.trim(), res.status);
-  }
-  return res;
-}
-async function getJson2(path) {
-  const res = await call(path);
-  return await res.json();
-}
-async function sendJson(method, path, body) {
-  const res = await call(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const text = await res.text();
-  return text ? JSON.parse(text) : void 0;
-}
-function kvPath(key) {
-  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
-}
-async function kvGetJson(key, fallback) {
-  try {
-    const res = await call(kvPath(key));
-    const text = await res.text();
-    if (!text)
-      return fallback;
-    return JSON.parse(text);
-  } catch (err) {
-    if (err instanceof HttpError && err.status === 404)
-      return fallback;
-    throw err;
-  }
-}
-async function kvBulkPutJson(entries) {
-  if (!entries.length)
-    return;
-  const items = entries.map((e) => ({ key: e.key, value: JSON.stringify(e.value) }));
-  for (const it of items) {
-    const n = byteLen(it.value);
-    if (n > KV_MAX_VALUE)
-      throw new HttpError(`KV value ${it.key} is ${Math.round(n / 1024)} KB, over the ${KV_MAX_VALUE / 1024} KB limit`, 413);
-  }
-  const batches = [];
-  let cur = [];
-  let size = 0;
-  for (const it of items) {
-    const n = it.key.length + it.value.length + 32;
-    if (cur.length && (cur.length >= KV_BULK_MAX_ENTRIES || size + n > KV_BULK_SAFE_BODY)) {
-      batches.push(cur);
-      cur = [];
-      size = 0;
-    }
-    cur.push(it);
-    size += n;
-  }
-  if (cur.length)
-    batches.push(cur);
-  for (const b of batches) {
-    try {
-      await sendJson("POST", "/kvstore/bulk", b);
-    } catch (err) {
-      if (err instanceof HttpError && (err.status === 404 || err.status === 405)) {
-        for (const e of b)
-          await call(kvPath(e.key), { method: "PUT", headers: { "content-type": "text/plain" }, body: e.value });
-        continue;
-      }
-      throw err;
-    }
-  }
-}
-async function upsertLookup(group, file, csv, description) {
-  const up = await call(`/m/${encodeURIComponent(group)}/system/lookups?filename=${encodeURIComponent(file)}`, {
-    method: "PUT",
-    headers: { "content-type": "text/csv" },
-    body: csv
-  });
-  const { filename } = await up.json();
-  const conf = { id: file, fileInfo: { filename }, description, tags: "misp,threat-intel,misp-intel-bridge", mode: "memory" };
-  const one = `/m/${encodeURIComponent(group)}/system/lookups/${encodeURIComponent(file)}`;
-  let exists = false;
-  try {
-    const cur = await getJson2(one);
-    exists = (cur?.items ?? []).some((i) => i.id === file);
-  } catch (err) {
-    if (!(err instanceof HttpError && err.status === 404))
-      throw err;
-  }
-  let res;
-  if (exists) {
-    try {
-      res = await sendJson("PATCH", one, conf);
-    } catch (err) {
-      if (!(err instanceof HttpError && err.status === 404))
-        throw err;
-      res = await sendJson("POST", `/m/${encodeURIComponent(group)}/system/lookups`, conf);
-    }
-  } else {
-    res = await sendJson("POST", `/m/${encodeURIComponent(group)}/system/lookups`, conf);
-  }
-  const item = res?.items?.[0];
-  return { version: item?.version, size: item?.size };
-}
-function publishOk(kind, group, file, rows, version) {
-  return { target: `${kind}:${group}`, kind, group, file, rows, ok: true, version, at: Date.now() };
-}
-function publishFail(kind, group, file, rows, message) {
-  return { target: `${kind}:${group}`, kind, group, file, rows, ok: false, message: clip(message, 300), at: Date.now() };
-}
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
-
 // backend/deploy.ts
 async function autoCommitDeploy(group, kind, files, message) {
   const enc = encodeURIComponent(group);
   const [status, info] = await Promise.all([
-    getJson2(`/version/status?group=${enc}`),
-    getJson2(`/master/groups/${enc}?fields=configVersion,workerCount,git.log`)
+    getJson(`/version/status?group=${enc}`),
+    getJson(`/master/groups/${enc}?fields=configVersion,workerCount,git.log`)
   ]);
   const s = analyzeGroup(group, kind, files, status?.items?.[0]?.files ?? [], info?.items?.[0]);
   const others = othersIncluded(s);
@@ -2631,23 +2695,101 @@ async function autoCommitDeploy(group, kind, files, message) {
   return { deployed: version };
 }
 
-// backend/engine.ts
-var SEARCH_GROUP = "default_search";
-var PAGE_SIZE = 1e3;
-var MAX_PAGES = 200;
+// backend/publish.ts
+async function existingIn(group) {
+  return listLookupIds(group).catch(() => void 0);
+}
+async function publishLookup(kind, group, file, rows, desc, existing) {
+  try {
+    const r = await upsertLookup(group, file, toCsv(rows), desc, existing);
+    return publishOk(kind, group, file, rows.length, r.version);
+  } catch (err) {
+    return publishFail(kind, group, file, rows.length, errorMessage(err));
+  }
+}
+async function shareToTaxii(profile, iocs, ctx) {
+  const share = profile.targets.taxii?.sourceId;
+  if (!share)
+    return void 0;
+  const { sources } = await loadConfig();
+  const dest = sources.find((s) => s.id === share);
+  const rows = filterTlp(iocs, profile.targets.taxiiMaxTlp ?? "green");
+  const label = dest ? `${dest.name}${dest.taxii?.collectionTitle ? ` \u203A ${dest.taxii.collectionTitle}` : ""}` : share;
+  try {
+    if (!dest)
+      throw new Error("The TAXII connection for sharing no longer exists");
+    const r = await pushObjects(dest, iocsToStixObjects(rows, { now: ctx.now }), ctx.log);
+    const res = publishOk("taxii", label, "STIX 2.1 indicators", rows.length, void 0);
+    return r.failure ? { ...res, ok: false, message: `${r.failure} object(s) rejected by the server` } : res;
+  } catch (err) {
+    return publishFail("taxii", label, "STIX 2.1 indicators", rows.length, errorMessage(err));
+  }
+}
+async function publishSearch(profile, iocs, desc, ctx) {
+  const byB = groupByBucket(iocs);
+  const out = [];
+  const existing = await existingIn(SEARCH_GROUP);
+  for (const b of profile.filters.buckets)
+    out.push(await publishLookup("search", SEARCH_GROUP, lookupFile(profile.prefix, b), byB[b], desc, existing));
+  out.push(await publishLookup("search", SEARCH_GROUP, `${profile.prefix}_all.csv`, iocs, desc, existing));
+  ctx.log(`Search: ${out.filter((r) => r.ok).length}/${out.length} lookup(s) published`);
+  return out;
+}
+async function maybeAutoDeploy(profile, kind, group, files, deploys, ctx) {
+  const where = `${kind === "edge" ? "Edge fleet" : "Stream group"} ${group}`;
+  if (!files.length)
+    return;
+  if (!isAutoDeploy(profile, group)) {
+    ctx.log(`${where}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
+    return;
+  }
+  try {
+    const waiting = (await kvGetJson(K.pending, EMPTY_PENDING)).groups[group]?.files ?? [];
+    const r = await autoCommitDeploy(group, kind, [.../* @__PURE__ */ new Set([...files, ...waiting])], `${COMMIT_PREFIX}: ${profile.name} sync (${files.length} lookup(s), automatic)`);
+    if (r.skipped) {
+      deploys.skipped[group] = r.skipped;
+      ctx.log(`${where}: lookups saved, automatic deploy skipped: ${r.skipped}`);
+      return;
+    }
+    deploys.deployed.push(group);
+    ctx.log(r.deployed ? `${where}: committed the app's lookup files and deployed ${r.deployed.slice(0, 8)} (automatic deploy is on)` : `${where}: lookups unchanged, nothing to deploy`);
+  } catch (err) {
+    const msg = errorMessage(err);
+    deploys.skipped[group] = `Automatic commit/deploy failed: ${msg}`;
+    ctx.log(`${where}: lookups saved, automatic commit/deploy failed: ${msg}`);
+  }
+}
+async function publishTargets(profile, iocs, ctx, deploys) {
+  const out = [];
+  const shared = await shareToTaxii(profile, iocs, ctx);
+  if (shared)
+    out.push(shared);
+  const desc = `${APP_NAME} \xB7 ${profile.name} \xB7 ${new Date(ctx.now).toISOString()}`;
+  if (profile.targets.search)
+    out.push(...await publishSearch(profile, iocs, desc, ctx));
+  const groups = [
+    ...profile.targets.stream.map((group) => ({ kind: "stream", group, max: profile.targets.streamMaxTlp })),
+    ...profile.targets.edge.map((group) => ({ kind: "edge", group, max: profile.targets.edgeMaxTlp }))
+  ];
+  for (const t of groups) {
+    const scoped = groupByBucket(filterTlp(iocs, t.max));
+    const results = [];
+    const existing = await existingIn(t.group);
+    for (const b of profile.filters.buckets)
+      results.push(await publishLookup(t.kind, t.group, lookupFile(profile.prefix, b), scoped[b], desc, existing));
+    await maybeAutoDeploy(profile, t.kind, t.group, results.filter((r) => r.ok).map((r) => r.file), deploys, ctx);
+    out.push(...results);
+  }
+  return out;
+}
+function publishShape(profile) {
+  const { targets, filters, prefix } = profile;
+  return JSON.stringify({ prefix, buckets: filters.buckets, maxTlp: filters.maxTlp, targets });
+}
+
+// backend/snapshot.ts
 var SNAP_MAX_ROWS = 3e4;
 var HASHES_PER_CHUNK = 6e3;
-var K = {
-  sources: "cfg/sources",
-  profiles: "cfg/profiles",
-  state: (pid) => `state/${pid}`,
-  snapIndex: (pid) => `snap/${pid}/index`,
-  snapChunk: (pid, n) => `snap/${pid}/${n}`,
-  hashChunk: (pid, n) => `snaphash/${pid}/${n}`,
-  runIndex: "runs/index",
-  run: (id) => `runs/${id}`,
-  audit: "audit"
-};
 function fnv(s) {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -2656,50 +2798,20 @@ function fnv(s) {
   }
   return h;
 }
-function emptyBuckets2() {
-  return Object.fromEntries(BUCKETS.map((b) => [b, 0]));
+function indicatorHashes(iocs) {
+  return iocs.map((i) => fnv(`${i.ioc_type}|${i.indicator}`)).sort((a, b) => a - b);
 }
-async function fetchAll(src, profile, ctx, maxPages = MAX_PAGES) {
-  const cutoff = profile.filters.publishedWithinDays > 0 ? Math.floor((ctx.now - profile.filters.publishedWithinDays * 864e5) / 1e3) : void 0;
-  if (src.kind === "feeds") {
-    const preview = maxPages < MAX_PAGES;
-    const r = await fetchFeeds(src, { now: ctx.now, cutoff, deadline: ctx.deadline, log: ctx.log, maxEvents: preview ? Math.min(maxPages, src.feeds?.maxEvents ?? 40) : void 0, partialOk: preview });
-    ctx.log(`Fetched ${r.attrs.length} indicator(s) from ${r.stats.filter((s) => s.requests).length} public feed(s) in ${r.stats.reduce((n, s) => n + s.requests, 0)} request(s)`);
-    return r.attrs;
-  }
-  if (isStixSource(src)) {
-    const r = await fetchStixObjects(src, { addedAfter: cutoff ? new Date(cutoff * 1e3).toISOString() : void 0, maxPages, deadline: ctx.deadline, now: ctx.now, log: ctx.log });
-    if (!r.complete && maxPages === MAX_PAGES)
-      throw new Error(`Read ${r.pages} page(s) (${r.objects.length} objects) before the time budget ran out; lookups were left unchanged. Narrow the profile's time window or increase the page size.`);
-    const { attrs, stats } = stixToAttributes(r.objects, ctx.now);
-    ctx.log(`Fetched ${stats.objects} STIX object(s) in ${r.pages} page(s) from ${src.name}: ${stats.indicators} indicator(s), ${stats.observables} observable(s), ${stats.unsupported} pattern(s) a lookup cannot express`);
-    return attrs;
-  }
-  const all = [];
-  for (let page = 1; page <= maxPages; page++) {
-    if (Date.now() > ctx.deadline)
-      throw new Error(`Time budget reached after ${page - 1} page(s); the next run resumes with a full rebuild.`);
-    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff), ctx.now);
-    all.push(...rows);
-    if (rows.length < PAGE_SIZE)
-      break;
-  }
-  ctx.log(`Fetched ${all.length} attribute(s) from ${src.name}`);
-  return all;
+function contentHash(iocs) {
+  return fnv(iocs.map((r) => IOC_COLUMNS.map((c) => r[c] ?? "").join("")).join("\n"));
 }
-function curateProfile(attrs, profile, src, now) {
-  return curate(attrs, { profile, now, sourceName: src.name });
-}
-function packRows(rows) {
-  return rows.map((r) => IOC_COLUMNS.map((c) => r[c]));
-}
-function packChunks(rows) {
+function packChunks(rows, maxBytes = KV_SAFE_VALUE) {
   const out = [];
   let cur = [];
   let size = 2;
-  for (const t of packRows(rows)) {
+  for (const r of rows) {
+    const t = IOC_COLUMNS.map((c) => r[c]);
     const n = byteLen(JSON.stringify(t)) + 1;
-    if (cur.length && size + n > KV_SAFE_VALUE) {
+    if (cur.length && size + n > maxBytes) {
       out.push(cur);
       cur = [];
       size = 2;
@@ -2719,113 +2831,29 @@ async function loadHashes(pid, index) {
   const parts = await Promise.all(Array.from({ length: index.hashChunks ?? 0 }, (_, n) => kvGetJson(K.hashChunk(pid, n), [])));
   return parts.flat();
 }
-function boundRun(run) {
-  const r = { ...run, message: clip(run.message, 500), log: run.log.map((l) => clip(l, 400) ?? "") };
-  while (r.log.length > 40 && byteLen(JSON.stringify(r)) > KV_SAFE_VALUE)
-    r.log = [...r.log.slice(0, 15), "\u2026 (log shortened)", ...r.log.slice(-(r.log.length - 16) * 0.7 | 0)];
-  return r;
+function snapshotEntries(pid, iocs, hashes, index) {
+  const chunks = packChunks(iocs.slice(0, SNAP_MAX_ROWS)).map((value, n) => ({ key: K.snapChunk(pid, n), value }));
+  const hashChunks = [];
+  for (let n = 0; n * HASHES_PER_CHUNK < hashes.length; n++)
+    hashChunks.push({ key: K.hashChunk(pid, n), value: hashes.slice(n * HASHES_PER_CHUNK, (n + 1) * HASHES_PER_CHUNK) });
+  const full = { ...index, chunks: chunks.length, total: iocs.length, hashChunks: hashChunks.length };
+  return { entries: [...chunks, ...hashChunks, { key: K.snapIndex(pid), value: full }], chunks: chunks.length };
 }
-function slimRun(run) {
-  return { ...run, message: clip(run.message, 300), log: [], targets: run.targets.map((t) => ({ ...t, message: clip(t.message, 160) })) };
+
+// backend/runrecord.ts
+var MAX_MESSAGE = 500;
+var MAX_LOG_LINE = 400;
+var KEEP_HEAD = 15;
+var MIN_LOG_LINES = 40;
+var TAIL_SHARE = 0.7;
+var SLIM_MESSAGE = 300;
+var SLIM_TARGET_MESSAGE = 160;
+function emptyBuckets2() {
+  return Object.fromEntries(BUCKETS.map((b) => [b, 0]));
 }
-async function publishTargets(profile, iocs, ctx, deploys) {
-  const out = [];
-  const share = profile.targets.taxii?.sourceId;
-  if (share) {
-    const { sources } = await loadConfig();
-    const dest = sources.find((s) => s.id === share);
-    const rows = filterTlp(iocs, profile.targets.taxiiMaxTlp ?? "green");
-    const label = dest ? `${dest.name}${dest.taxii?.collectionTitle ? ` \u203A ${dest.taxii.collectionTitle}` : ""}` : share;
-    try {
-      if (!dest)
-        throw new Error("The TAXII connection for sharing no longer exists");
-      const objects = iocsToStixObjects(rows, { now: ctx.now });
-      const r = await pushObjects(dest, objects, ctx.log);
-      const res = publishOk("taxii", label, "STIX 2.1 indicators", rows.length, void 0);
-      if (r.failure)
-        Object.assign(res, { ok: false, message: `${r.failure} object(s) rejected by the server` });
-      out.push(res);
-    } catch (err) {
-      out.push(publishFail("taxii", label, "STIX 2.1 indicators", rows.length, err instanceof Error ? err.message : String(err)));
-    }
-  }
-  const buckets = profile.filters.buckets;
-  const desc = `MISP Intel Bridge \xB7 ${profile.name} \xB7 ${new Date(ctx.now).toISOString()}`;
-  if (profile.targets.search) {
-    const byB = groupByBucket(iocs);
-    for (const b of buckets) {
-      const f = lookupFile(profile.prefix, b);
-      try {
-        const r = await upsertLookup(SEARCH_GROUP, f, toCsv(byB[b]), desc);
-        out.push(publishOk("search", SEARCH_GROUP, f, byB[b].length, r.version));
-      } catch (err) {
-        out.push(publishFail("search", SEARCH_GROUP, f, byB[b].length, String(err instanceof Error ? err.message : err)));
-      }
-    }
-    const allFile = `${profile.prefix}_all.csv`;
-    try {
-      const r = await upsertLookup(SEARCH_GROUP, allFile, toCsv(iocs), desc);
-      out.push(publishOk("search", SEARCH_GROUP, allFile, iocs.length, r.version));
-    } catch (err) {
-      out.push(publishFail("search", SEARCH_GROUP, allFile, iocs.length, String(err instanceof Error ? err.message : err)));
-    }
-    const okCount = out.filter((r) => r.kind === "search" && r.ok).length;
-    ctx.log(`Search: ${okCount}/${buckets.length + 1} lookup(s) published`);
-  }
-  const groupTargets = [
-    ...profile.targets.stream.map((g) => ({ kind: "stream", group: g, max: profile.targets.streamMaxTlp })),
-    ...profile.targets.edge.map((g) => ({ kind: "edge", group: g, max: profile.targets.edgeMaxTlp }))
-  ];
-  for (const t of groupTargets) {
-    const scoped = groupByBucket(filterTlp(iocs, t.max));
-    const files = [];
-    const results = [];
-    for (const b of buckets) {
-      const f = lookupFile(profile.prefix, b);
-      try {
-        const r = await upsertLookup(t.group, f, toCsv(scoped[b]), desc);
-        files.push(f);
-        results.push(publishOk(t.kind, t.group, f, scoped[b].length, r.version));
-      } catch (err) {
-        results.push(publishFail(t.kind, t.group, f, scoped[b].length, String(err instanceof Error ? err.message : err)));
-      }
-    }
-    const where = `${t.kind === "edge" ? "Edge fleet" : "Stream group"} ${t.group}`;
-    if (files.length && isAutoDeploy(profile, t.group)) {
-      try {
-        const rec = (await kvGetJson(PENDING_KEY, EMPTY_PENDING)).groups[t.group];
-        const r = await autoCommitDeploy(t.group, t.kind, [.../* @__PURE__ */ new Set([...files, ...rec?.files ?? []])], `${COMMIT_PREFIX}: ${profile.name} sync (${files.length} lookup(s), automatic)`);
-        if (r.deployed) {
-          deploys.deployed.push(t.group);
-          ctx.log(`${where}: committed the app's lookup files and deployed ${r.deployed.slice(0, 8)} (automatic deploy is on)`);
-        } else if (r.skipped) {
-          deploys.skipped[t.group] = r.skipped;
-          ctx.log(`${where}: lookups saved, automatic deploy skipped: ${r.skipped}`);
-        } else {
-          deploys.deployed.push(t.group);
-          ctx.log(`${where}: lookups unchanged, nothing to deploy`);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        deploys.skipped[t.group] = `Automatic commit/deploy failed: ${msg}`;
-        ctx.log(`${where}: lookups saved, automatic commit/deploy failed: ${msg}`);
-      }
-    } else if (files.length) {
-      ctx.log(`${where}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
-    }
-    out.push(...results);
-  }
-  return out;
-}
-async function runProfile(profile, src, trigger, ctx, force = false) {
-  const runId = `${ctx.now}-${profile.id}`;
-  const log = [];
-  const say = (m) => {
-    log.push(`${(/* @__PURE__ */ new Date()).toISOString().slice(11, 19)} ${m}`);
-    ctx.log(m);
-  };
-  const run = {
-    id: runId,
+function newRun(id, profile, trigger) {
+  return {
+    id,
     profileId: profile.id,
     profileName: profile.name,
     trigger,
@@ -2839,80 +2867,182 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     added: 0,
     removed: 0,
     targets: [],
-    log
+    log: []
   };
-  const prevState = await kvGetJson(K.state(profile.id), null);
-  const prevIndex = await kvGetJson(K.snapIndex(profile.id), null);
+}
+function boundRun(run) {
+  const r = {
+    ...run,
+    message: clip(run.message, MAX_MESSAGE),
+    log: run.log.map((l) => clip(l, MAX_LOG_LINE) ?? ""),
+    targets: run.targets.map((t) => ({ ...t, message: clip(t.message, MAX_MESSAGE) }))
+  };
+  while (r.log.length > MIN_LOG_LINES && byteLen(JSON.stringify(r)) > KV_SAFE_VALUE) {
+    const tail = Math.floor((r.log.length - KEEP_HEAD - 1) * TAIL_SHARE);
+    r.log = [...r.log.slice(0, KEEP_HEAD), "\u2026 (log shortened)", ...r.log.slice(-tail)];
+  }
+  return r;
+}
+function slimRun(run) {
+  return { ...run, message: clip(run.message, SLIM_MESSAGE), log: [], targets: run.targets.map((t) => ({ ...t, message: clip(t.message, SLIM_TARGET_MESSAGE) })) };
+}
+
+// backend/lock.ts
+async function acquireRunLock(pid, runId, until) {
+  const cur = await kvGetJson(K.lock(pid), null);
+  if (cur && cur.until > Date.now() && cur.runId !== runId)
+    return cur.runId;
+  await kvPutJson(K.lock(pid), { runId, until });
+  return void 0;
+}
+async function releaseRunLock(pid, runId) {
+  const cur = await kvGetJson(K.lock(pid), null).catch(() => null);
+  if (!cur || cur.runId === runId)
+    await kvDelete(K.lock(pid)).catch(() => void 0);
+}
+
+// backend/engine.ts
+var PAGE_SIZE = 1e3;
+var MAX_PAGES = 200;
+var IncompleteReadError = class extends Error {
+};
+async function fetchAll(src, profile, ctx, opts = {}) {
+  const maxPages = opts.maxPages ?? MAX_PAGES;
+  const preview = !!opts.preview;
+  const cutoff = profile.filters.publishedWithinDays > 0 ? Math.floor((ctx.now - profile.filters.publishedWithinDays * 864e5) / 1e3) : void 0;
+  if (src.kind === "feeds") {
+    const r = await fetchFeeds(src, { now: ctx.now, cutoff, deadline: ctx.deadline, log: ctx.log, maxEvents: preview ? Math.min(maxPages, src.feeds?.maxEvents ?? 40) : void 0, partialOk: preview });
+    ctx.log(`Fetched ${r.attrs.length} indicator(s) from ${r.stats.filter((s) => s.requests).length} public feed(s) in ${r.stats.reduce((n, s) => n + s.requests, 0)} request(s)`);
+    return r.attrs;
+  }
+  if (isStixSource(src)) {
+    const r = await fetchStixObjects(src, { addedAfter: cutoff ? new Date(cutoff * 1e3).toISOString() : void 0, maxPages, deadline: ctx.deadline, now: ctx.now, log: ctx.log });
+    if (!r.complete && !preview) {
+      throw new IncompleteReadError(`Read ${r.pages} page(s) (${r.objects.length} objects) but the collection has more; lookups were left unchanged. ${r.reason ?? "Narrow the profile's time window."}`);
+    }
+    const { attrs, stats } = stixToAttributes(r.objects, ctx.now);
+    ctx.log(`Fetched ${stats.objects} STIX object(s) in ${r.pages} page(s) from ${src.name}: ${stats.indicators} indicator(s), ${stats.observables} observable(s), ${stats.unsupported} pattern(s) a lookup cannot express`);
+    return attrs;
+  }
+  const all = [];
+  for (let page = 1; ; page++) {
+    if (page > maxPages) {
+      if (preview)
+        break;
+      throw new IncompleteReadError(`MISP returned more than ${maxPages * PAGE_SIZE} attributes; lookups were left unchanged. Narrow the profile (time window, types or tags).`);
+    }
+    if (Date.now() > ctx.deadline)
+      throw new IncompleteReadError(`Time budget reached after ${page - 1} page(s); lookups were left unchanged and the next run rebuilds in full.`);
+    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff), ctx.now);
+    all.push(...rows);
+    if (rows.length < PAGE_SIZE)
+      break;
+  }
+  ctx.log(`Fetched ${all.length} attribute(s) from ${src.name}`);
+  return all;
+}
+async function nextPending(run, profile, deploys, now) {
+  const saved = run.targets.filter((t) => (t.kind === "stream" || t.kind === "edge") && t.ok && !deploys.deployed.includes(t.group));
+  if (!saved.length && !deploys.deployed.length)
+    return null;
+  let pending = await kvGetJson(K.pending, EMPTY_PENDING);
+  for (const t of saved) {
+    const skipped = deploys.skipped[t.group];
+    pending = mergePending(pending, t.group, t.kind, [t.file], skipped ? `Sync: ${profile.name} (automatic deploy skipped: ${skipped})` : `Sync: ${profile.name}`, now);
+  }
+  for (const g of deploys.deployed)
+    pending = dropPending(pending, g);
+  return pending;
+}
+function runIndexEntry(run, index) {
+  return { key: K.runIndex, value: fitList([slimRun(run), ...index.filter((r) => r.id !== run.id)].slice(0, RUN_INDEX_MAX)) };
+}
+async function runProfile(profile, src, trigger, ctx, force = false) {
+  const runId = `${ctx.now}-${profile.id}`;
+  const run = newRun(runId, profile, trigger);
+  const say = (m) => {
+    run.log.push(`${(/* @__PURE__ */ new Date()).toISOString().slice(11, 19)} ${m}`);
+    ctx.log(m);
+  };
+  let prevState = null;
+  let published = false;
+  let locked = false;
   try {
+    const holder = await acquireRunLock(profile.id, runId, ctx.deadline + 6e4);
+    if (holder) {
+      run.status = "skipped";
+      run.message = `Another run of this feed is in progress (${holder}); this one was skipped.`;
+      run.finishedAt = Date.now();
+      say(run.message);
+      return run;
+    }
+    locked = true;
+    if (!isValidPrefix(profile.prefix))
+      throw new Error(`"${profile.prefix}" is not a valid lookup prefix (lowercase letters, digits and _, starting with a letter). Fix it in the feed's settings.`);
+    prevState = await kvGetJson(K.state(profile.id), null);
+    const prevIndex = await kvGetJson(K.snapIndex(profile.id), null);
     say(`Run started (${trigger}) for "${profile.name}" from ${src.name}`);
     const attrs = await fetchAll(src, profile, { ...ctx, log: say });
-    const cur = curateProfile(attrs, profile, src, ctx.now);
-    run.fetched = cur.fetched;
-    run.published = cur.iocs.length;
-    run.suppressed = Object.values(cur.bySuppress).reduce((a, b) => a + (b ?? 0), 0);
-    run.byBucket = cur.byBucket;
-    run.bySuppress = cur.bySuppress;
+    const cur = curate(attrs, { profile, now: ctx.now, sourceName: src.name });
+    Object.assign(run, {
+      fetched: cur.fetched,
+      published: cur.iocs.length,
+      suppressed: Object.values(cur.bySuppress).reduce((a, b) => a + (b ?? 0), 0),
+      byBucket: cur.byBucket,
+      bySuppress: cur.bySuppress
+    });
     say(`Curated ${cur.iocs.length} indicator(s); held back ${run.suppressed}`);
-    const hashes = cur.iocs.map((i) => fnv(`${i.ioc_type}|${i.indicator}`)).sort((a, b) => a - b);
-    const setHash = fnv(cur.iocs.map((i) => `${i.ioc_type}|${i.indicator}|${i.misp_score}|${i.misp_tlp}|${i.misp_expires}`).join("\n"));
+    const hashes = indicatorHashes(cur.iocs);
+    const setHash = contentHash(cur.iocs);
+    const targetsHash = fnv(publishShape(profile));
     const prev = new Set(await loadHashes(profile.id, prevIndex));
     const next = new Set(hashes);
     run.added = hashes.filter((h) => !prev.has(h)).length;
     run.removed = [...prev].filter((h) => !next.has(h)).length;
     say(`Changes since last run: +${run.added} / -${run.removed}`);
     const deploys = { deployed: [], skipped: {} };
-    const unchanged = !force && prevIndex?.setHash === setHash && prevState?.lastStatus === "success";
+    const unchanged = !force && prevIndex?.setHash === setHash && prevIndex?.targetsHash === targetsHash && prevState?.lastStatus === "success";
     if (unchanged) {
       say("No changes: lookups already current, nothing to publish");
       run.targets = prevState?.published ?? [];
     } else {
-      run.targets = await publishTargets(profile, cur.iocs, { ...ctx, log: say }, deploys);
+      run.targets = await publishTargets(profile, cur.iocs, { now: ctx.now, log: say }, deploys);
+      published = true;
     }
     const failed = run.targets.filter((t) => !t.ok).length;
     run.status = failed === 0 ? "success" : failed === run.targets.length ? "failed" : "partial";
-    const chunks = packChunks(cur.iocs.slice(0, SNAP_MAX_ROWS)).map((value, n) => ({ key: K.snapChunk(profile.id, n), value }));
-    const hashChunks = [];
-    for (let n = 0; n * HASHES_PER_CHUNK < hashes.length; n++)
-      hashChunks.push({ key: K.hashChunk(profile.id, n), value: hashes.slice(n * HASHES_PER_CHUNK, (n + 1) * HASHES_PER_CHUNK) });
-    const index = { chunks: chunks.length, total: cur.iocs.length, hashChunks: hashChunks.length, setHash, at: ctx.now };
     run.finishedAt = Date.now();
     const state = {
       profileId: profile.id,
       lastRunId: runId,
       lastRunAt: ctx.now,
+      lastScheduledAt: trigger === "schedule" ? ctx.now : prevState?.lastScheduledAt,
       lastStatus: run.status,
       lastSuccessAt: run.status === "success" ? ctx.now : prevState?.lastSuccessAt,
       count: cur.iocs.length,
       byBucket: cur.byBucket,
-      snapshotChunks: chunks.length,
+      snapshotChunks: 0,
       published: run.targets
     };
+    const snap = unchanged ? void 0 : snapshotEntries(profile.id, cur.iocs, hashes, { setHash, targetsHash, at: ctx.now });
+    const snapshot = snap?.entries ?? [];
+    state.snapshotChunks = snap ? snap.chunks : prevState?.snapshotChunks ?? 0;
+    const pending = published ? await nextPending(run, profile, deploys, ctx.now) : null;
     const runIndex = await kvGetJson(K.runIndex, []);
-    let pending = null;
-    if (!unchanged) {
-      for (const t of run.targets) {
-        if (t.kind !== "stream" && t.kind !== "edge" || !t.ok || deploys.deployed.includes(t.group))
-          continue;
-        const why = deploys.skipped[t.group] ? `Sync: ${profile.name} (automatic deploy skipped: ${deploys.skipped[t.group]})` : `Sync: ${profile.name}`;
-        pending = mergePending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), t.group, t.kind, [t.file], why, ctx.now);
-      }
-      for (const g of deploys.deployed)
-        pending = dropPending(pending ?? await kvGetJson(PENDING_KEY, EMPTY_PENDING), g);
+    const essentials = [...pending ? [{ key: K.pending, value: pending }] : [], { key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, runIndexEntry(run, runIndex)];
+    try {
+      await kvBulkPutJson([...essentials, ...snapshot]);
+    } catch (err) {
+      say(`Could not save the indicator snapshot (${errorMessage(err)}); the lookups are published.`);
+      await kvBulkPutJson(essentials);
     }
-    await kvBulkPutJson([
-      ...pending ? [{ key: PENDING_KEY, value: pending }] : [],
-      ...unchanged ? [] : [...chunks, ...hashChunks, { key: K.snapIndex(profile.id), value: index }],
-      { key: K.state(profile.id), value: state },
-      { key: K.run(runId), value: boundRun(run) },
-      { key: K.runIndex, value: fitList([slimRun(run), ...runIndex.filter((r) => r.id !== runId)].slice(0, 60)) }
-    ]);
     say(`Run finished: ${run.status}`);
     return run;
   } catch (err) {
     run.status = "failed";
-    run.message = err instanceof Error ? err.message : String(err);
+    run.message = errorMessage(err);
     run.finishedAt = Date.now();
-    say(`Run failed: ${run.message}`);
+    say(`Run failed: ${run.message}${published ? " (after publishing; the lookups are updated, run history may be incomplete)" : ""}`);
     const runIndex = await kvGetJson(K.runIndex, []).catch(() => []);
     const state = {
       ...prevState ?? { profileId: profile.id, count: 0, byBucket: emptyBuckets2(), snapshotChunks: 0, published: [] },
@@ -2920,28 +3050,23 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       lastRunAt: ctx.now,
       lastStatus: "failed"
     };
-    await kvBulkPutJson([
-      { key: K.state(profile.id), value: state },
-      { key: K.run(runId), value: boundRun(run) },
-      { key: K.runIndex, value: fitList([slimRun(run), ...runIndex].slice(0, 60)) }
-    ]).catch(() => void 0);
+    await kvBulkPutJson([{ key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, runIndexEntry(run, runIndex)]).catch(() => void 0);
     return run;
+  } finally {
+    if (locked)
+      await releaseRunLock(profile.id, runId);
   }
-}
-async function loadConfig() {
-  const [sources, profiles] = await Promise.all([kvGetJson(K.sources, []), kvGetJson(K.profiles, [])]);
-  return { sources, profiles };
 }
 
 // backend/sync.ts
+var RUN_BUDGET_MS = 78e4;
 async function onRequest(request) {
   const started = Date.now();
-  const deadline = started + 78e4;
+  const deadline = started + RUN_BUDGET_MS;
   const body = await request.json().catch(() => ({}));
   const now = Date.now();
   const log = (m) => console.log(`[sync] ${m}`);
   const { sources, profiles } = await loadConfig();
-  const results = [];
   if (body.profileId) {
     const p = profiles.find((x) => x.id === body.profileId);
     if (!p)
@@ -2949,27 +3074,30 @@ async function onRequest(request) {
     const src = sources.find((s) => s.id === p.sourceId);
     if (!src)
       return json({ error: `Profile ${p.name} points at a missing source` }, 400);
-    results.push(await runProfile(p, src, "manual", { now, log, deadline }, !!body.force));
-    return json({ runs: results });
+    return json({ runs: [await runProfile(p, src, "manual", { now, log, deadline }, !!body.force)] });
   }
   const reconcile = body.scheduleId === "nightly-reconcile";
+  const results = [];
+  const errors = [];
   for (const p of profiles) {
     if (Date.now() > deadline)
       break;
-    if (!p.enabled)
+    if (!p.enabled || p.schedule.mode === "manual")
       continue;
     const src = sources.find((s) => s.id === p.sourceId);
     if (!src)
       continue;
-    const st = await kvGetJson(K.state(p.id), null);
-    if (!reconcile && !isDue(p, st?.lastRunAt, now))
-      continue;
-    if (reconcile && p.schedule.mode === "manual")
-      continue;
-    results.push(await runProfile(p, src, "schedule", { now, log, deadline }, reconcile));
+    try {
+      if (!reconcile && !isDue(p, await kvGetJson(K.state(p.id), null), now))
+        continue;
+      results.push(await runProfile(p, src, "schedule", { now, log, deadline }, reconcile));
+    } catch (err) {
+      errors.push(`${p.name}: ${errorMessage(err)}`);
+      log(`profile ${p.id} failed before its run started: ${errorMessage(err)}`);
+    }
   }
   log(`tick ${body.scheduleId ?? "manual"}: ran ${results.length} profile(s) in ${Date.now() - started} ms`);
-  return json({ runs: results.map((r) => ({ ...r, log: [] })) });
+  return json({ runs: results.map((r) => ({ ...r, log: [] })), errors });
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {

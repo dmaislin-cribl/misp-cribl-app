@@ -418,6 +418,10 @@ function mispMeta(labels) {
   }
   return out;
 }
+function stixTime(t) {
+  const ms = typeof t === "string" ? Date.parse(t) : NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
 function stixToAttributes(objects, now) {
   const byId = /* @__PURE__ */ new Map();
   const byType = {};
@@ -426,7 +430,7 @@ function stixToAttributes(objects, now) {
       continue;
     byType[o.type] = (byType[o.type] ?? 0) + 1;
     const prev = byId.get(o.id);
-    if (!prev || String(o.modified ?? "") >= String(prev.modified ?? ""))
+    if (!prev || stixTime(o.modified) >= stixTime(prev.modified))
       byId.set(o.id, o);
   }
   const all = [...byId.values()];
@@ -590,7 +594,7 @@ function scoItems(sco2, resolve) {
       return Object.entries(sco2.hashes ?? {}).map(([k, h]) => ({ t: HASH_TYPES[k.toLowerCase()], h })).filter((x) => x.t && typeof x.h === "string").map((x) => ({ type: x.t, value: x.h.toLowerCase() }));
     case "network-traffic": {
       const dst = resolve(sco2.dst_ref);
-      return dst ? scoItems(dst, resolve).map((i) => i.type === "ip-dst" ? i : i) : [];
+      return dst ? scoItems(dst, resolve) : [];
     }
     default:
       return [];
@@ -667,6 +671,7 @@ function isStixSource(s) {
 function isStixBundle(s) {
   return s.kind === "stix-url" || s.kind === "demo-stix";
 }
+var TICK_SLACK = 5 * 6e4;
 
 // shared/normalize.ts
 var TYPE_BUCKET = {
@@ -1152,14 +1157,23 @@ function netReason(err) {
   }
 }
 
-// backend/misp.ts
-var HEADERS = { accept: "application/json", "content-type": "application/json" };
-var MispError = class extends Error {
-  constructor(message, status) {
+// backend/errors.ts
+var UpstreamError = class extends Error {
+  constructor(message, status = 0) {
     super(message);
     this.status = status;
+    this.name = new.target.name;
   }
 };
+var MispError = class extends UpstreamError {
+};
+var TaxiiError = class extends UpstreamError {
+};
+var FeedError = class extends UpstreamError {
+};
+
+// backend/misp.ts
+var HEADERS = { accept: "application/json", "content-type": "application/json" };
 function explain(status, body) {
   if (status === 403)
     return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
@@ -1203,6 +1217,30 @@ async function searchAttributes(src, body, now) {
     return r;
   return r?.Attribute ?? [];
 }
+
+// shared/keys.ts
+var APP_NAME = "MISP Intel Bridge";
+var PRODUCER = `Cribl ${APP_NAME}`;
+var K = {
+  sources: "cfg/sources",
+  profiles: "cfg/profiles",
+  hunts: "cfg/hunts",
+  state: (pid) => `state/${pid}`,
+  snapIndex: (pid) => `snap/${pid}/index`,
+  snapChunk: (pid, n) => `snap/${pid}/${n}`,
+  hashChunk: (pid, n) => `snaphash/${pid}/${n}`,
+  runIndex: "runs/index",
+  run: (id) => `runs/${id}`,
+  audit: "audit",
+  /** Stream/Edge lookups saved but not deployed yet (survives Factory reset). */
+  pending: "deploy/pending",
+  /** Short lease so two runs of one profile never overlap. */
+  lock: (pid) => `lock/${pid}`,
+  onboarding: (userKey) => `onboarding/${userKey}`,
+  /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
+  sightings: (sourceId) => `sightings/${sourceId}`
+};
+var RESET_FIXED = [K.sources, K.profiles, K.hunts, K.runIndex, K.audit];
 
 // shared/kvlimits.ts
 var KV_MAX_VALUE = 100 * 1024;
@@ -1484,12 +1522,6 @@ function demoStixBundle(now) {
 var ACCEPT_21 = "application/taxii+json;version=2.1";
 var ACCEPT_20 = "application/vnd.oasis.taxii+json; version=2.0";
 var STIX_20 = "application/vnd.oasis.stix+json; version=2.0";
-var TaxiiError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
 function explain2(status, body, what) {
   if (status === 401 || status === 403)
     return `${what} refused the request (${status}). Check the credentials and that this account can read the collection.`;
@@ -1591,7 +1623,7 @@ async function fetchStixObjects(src, opts) {
     let start = 0;
     for (; pages < opts.maxPages; pages++) {
       if (Date.now() > opts.deadline)
-        return { objects, pages, complete: false };
+        return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
       const q = opts.addedAfter ? `?added_after=${encodeURIComponent(opts.addedAfter)}` : "";
       const r = await tfetch(`${objectsUrl}${q}`, { accept: STIX_20, headers: { range: `items ${start}-${start + limit - 1}` } });
       const got = objectsFromJson(r.data);
@@ -1603,13 +1635,13 @@ async function fetchStixObjects(src, opts) {
         return { objects, pages: pages + 1, complete: true };
       await pause(400);
     }
-    return { objects, pages, complete: false };
+    return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
   }
   let next;
   let addedAfter = opts.addedAfter;
   for (; pages < opts.maxPages; pages++) {
     if (Date.now() > opts.deadline)
-      return { objects, pages, complete: false };
+      return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
     const params = new URLSearchParams({ limit: String(limit) });
     if (addedAfter)
       params.set("added_after", addedAfter);
@@ -1625,13 +1657,13 @@ async function fetchStixObjects(src, opts) {
     else {
       const last2 = r.headers.get("x-taxii-date-added-last");
       if (!last2 || last2 === addedAfter)
-        return { objects, pages: pages + 1, complete: true };
+        return { objects, pages: pages + 1, complete: false, reason: "The server reported more objects but gave no next page or a later X-TAXII-Date-Added-Last, so paging could not continue." };
       addedAfter = last2;
       next = void 0;
     }
     await pause(300);
   }
-  return { objects, pages, complete: false };
+  return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
 }
 
 // shared/feeds.ts
@@ -1872,8 +1904,6 @@ async function pace() {
     await new Promise((r) => setTimeout(r, wait));
   last = Date.now();
 }
-var FeedError = class extends Error {
-};
 function explain3(status, body, preset) {
   const who = `${preset.name} (${preset.provider})`;
   if (status === 0)

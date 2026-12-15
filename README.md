@@ -41,7 +41,7 @@ MISP Intel Bridge is a Cribl app for operationalising threat intelligence from M
 ## Before You Install
 
 * Required Cribl product or deployment type: Cribl.Cloud with the App Platform on an Enterprise plan (backend functions and outbound access).
-* Required permissions or roles: an admin installs and shares the app. The app calls only the Cribl API paths listed below, so it works with Strict mode on or off. It finds Cribl Detect through Detect's security pack (`cribl-siem`) and detection datasets in `default_search`.
+* Required permissions or roles: an admin installs and shares the app. The app calls only the Cribl API paths listed below, so it works with Strict mode on or off. It recognizes Cribl Detect by Detect's detection datasets (`sec_ocsf_detection_*`) in Search.
 * Required external systems or APIs: none for the demo feeds. Public threat feeds need outbound HTTPS to the feed hosts, which ship with the app. For your own intel, a MISP instance, TAXII server or STIX bundle URL reachable from Cribl.Cloud over HTTPS.
 * Required configuration values: for MISP, the base URL and an API key for a user with read access (and sightings permission if you send sightings). For TAXII, the discovery URL or API root and the sign-in the server needs.
 * Known limits or prerequisites: private IP addresses are blocked for outbound calls. The IOC explorer shows up to 30,000 indicators per profile; lookups hold the full set.
@@ -93,7 +93,7 @@ Install the newer version with any method above. Feeds, connections, hunts, run 
 ### After Installing
 * Share the app with its users. The demo feeds work straight away.
 * For a real MISP, TAXII server or STIX bundle URL, an admin authorizes the host once under the app's Settings > External API Access. The Connections page generates the exact entry (see Configuration).
-* Strict mode can be on or off; the app needs only the paths it declares.
+* Strict mode is off by default when the app is installed. You can turn it on in the app's Permissions settings: the app needs only the paths it declares.
 
 ### Committing and Deploying to Stream and Edge
 Search lookups are live as soon as a sync uploads them. Stream Worker Groups and Edge Fleets work differently: workers only use a lookup after it is committed and deployed. By default the app does not do that on its own: each sync only **saves** the lookups in the group, and the app then reminds you on every page with a **Stream and Edge lookups are not live yet** banner until they are deployed. **Distribution** marks each file as Live, Saved (not committed) or Committed (not deployed).
@@ -253,7 +253,7 @@ The Demo MISP, the Demo TAXII feed and the Demo STIX bundle make no external cal
 
 ## Data And Storage
 
-* App KV store: sources, profiles, hunts, run history (last 60 runs), audit trail (last 300 entries), per-profile state and a bounded indicator snapshot for the explorer.
+* App KV store: sources, profiles, hunts, run history (last 60 runs), audit trail (last 300 entries, append-only: it can be cleared as a whole, which is itself recorded, but entries cannot be deleted one by one), per-profile state and a bounded indicator snapshot for the explorer.
 * Per-user onboarding state in the app KV store: whether the introduction was seen and which tutorials are complete.
 * Encrypted KV: one credential per MISP, TAXII or STIX URL connection (the full header value the proxy injects), and the optional abuse.ch Auth-Key shared by Public threat feeds connections.
 * Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only), one set per feed.
@@ -279,7 +279,7 @@ This app is a proof of concept for demos and evaluations, including the Cribl De
 ### The App Opens But Some Features Do Not Work
 Possible causes:
 * A call was blocked: check that the app's declared permissions were approved at install, and the user's access to the app.
-* Detect shows as not set up although it is installed: the app looks for the `cribl-siem` security pack and the `sec_ocsf_detection_*` datasets in `default_search`, which Detect creates when you link a Lakehouse engine in Detect. Until then there is nothing for the app to see.
+* Detect shows as not set up although it is installed: the app looks for Detect's `sec_ocsf_detection_*` datasets in Search, which Detect creates when you link a Lakehouse engine in Detect. Until then there is nothing for the app to see.
 * No sync has run yet: hunts need the `<prefix>_all` lookup in default_search.
 
 ### The App Cannot Connect To A TAXII Server

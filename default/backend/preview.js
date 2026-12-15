@@ -33,6 +33,7 @@ function tlpRank(t) {
   const i = TLP_LEVELS.indexOf(t);
   return i < 0 ? 0 : i;
 }
+var TICK_SLACK = 5 * 6e4;
 
 // shared/normalize.ts
 var TYPE_BUCKET = {
@@ -335,9 +336,10 @@ function curate(attrs, opts) {
         continue;
       }
       let score;
-      const decay = a.decay_score?.length ? Math.max(...a.decay_score.map((d) => d.score)) : void 0;
+      const decays = (a.decay_score ?? []).map((d) => Number(d?.score)).filter(Number.isFinite);
+      const decay = decays.length ? Math.max(...decays) : void 0;
       if (decay !== void 0)
-        score = Math.round(decay);
+        score = Math.round(Math.max(0, Math.min(100, decay)));
       else {
         const base = conf ?? 55;
         const ids = truthy(a.to_ids) ? 15 : 0;
@@ -421,376 +423,133 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   return body;
 }
 
-// shared/demo.ts
-var OBSERVED_SCANNERS = [
-  "64.205.72.85",
-  "64.205.72.182",
-  "86.38.187.252",
-  "185.216.145.177",
-  "193.32.209.247",
-  "69.5.169.203",
-  "31.14.254.82",
-  "194.50.235.142",
-  "193.176.31.158",
-  "5.226.140.104",
-  "81.19.216.76",
-  "45.133.173.130",
-  "89.21.67.184",
-  "89.37.172.151",
-  "195.206.182.194",
-  "5.252.83.160"
-];
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = a + 1831565813 >>> 0;
-    let t = a;
-    t = Math.imul(t ^ t >>> 15, t | 1);
-    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-}
-function uuidFrom(rnd) {
-  const h = () => Math.floor(rnd() * 65536).toString(16).padStart(4, "0");
-  return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
-}
-function hex(rnd, len) {
-  let s = "";
-  while (s.length < len)
-    s += Math.floor(rnd() * 16).toString(16);
-  return s;
-}
-var WORDS = ["secure", "login", "update", "account", "verify", "cloud", "portal", "drive", "docs", "invoice", "billing", "auth", "cdn", "sync", "mail", "support", "office", "files", "share", "service", "online", "access", "id", "pay", "check"];
-var TLDS = ["top", "xyz", "click", "online", "info", "site", "live", "shop", "icu", "buzz", "cyou", "monster"];
-function domain(rnd) {
-  const w = () => WORDS[Math.floor(rnd() * WORDS.length)];
-  const n = Math.floor(rnd() * 900 + 100);
-  return `${w()}-${w()}${n}.${TLDS[Math.floor(rnd() * TLDS.length)]}`;
-}
-function ip(rnd) {
-  const firsts = [5, 23, 31, 37, 45, 46, 62, 77, 78, 79, 80, 81, 85, 87, 89, 91, 92, 93, 94, 95, 103, 104, 107, 109, 141, 146, 147, 149, 154, 156, 162, 176, 178, 179, 185, 188, 193, 194, 195, 212, 213, 217];
-  const a = firsts[Math.floor(rnd() * firsts.length)];
-  return `${a}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 253) + 2}`;
-}
-var T = {
-  scan: 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
-  vulnScan: 'misp-galaxy:mitre-attack-pattern="Vulnerability Scanning - T1595.002"',
-  bruteforce: 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
-  phishAttach: 'misp-galaxy:mitre-attack-pattern="Spearphishing Attachment - T1566.001"',
-  phishLink: 'misp-galaxy:mitre-attack-pattern="Spearphishing Link - T1566.002"',
-  web: 'misp-galaxy:mitre-attack-pattern="Web Protocols - T1071.001"',
-  ingress: 'misp-galaxy:mitre-attack-pattern="Ingress Tool Transfer - T1105"',
-  encrypt: 'misp-galaxy:mitre-attack-pattern="Data Encrypted for Impact - T1486"',
-  dos: 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
-  validAccts: 'misp-galaxy:mitre-attack-pattern="Valid Accounts - T1078"'
+// shared/keys.ts
+var APP_NAME = "MISP Intel Bridge";
+var PRODUCER = `Cribl ${APP_NAME}`;
+var K = {
+  sources: "cfg/sources",
+  profiles: "cfg/profiles",
+  hunts: "cfg/hunts",
+  state: (pid) => `state/${pid}`,
+  snapIndex: (pid) => `snap/${pid}/index`,
+  snapChunk: (pid, n) => `snap/${pid}/${n}`,
+  hashChunk: (pid, n) => `snaphash/${pid}/${n}`,
+  runIndex: "runs/index",
+  run: (id) => `runs/${id}`,
+  audit: "audit",
+  /** Stream/Edge lookups saved but not deployed yet (survives Factory reset). */
+  pending: "deploy/pending",
+  /** Short lease so two runs of one profile never overlap. */
+  lock: (pid) => `lock/${pid}`,
+  onboarding: (userKey) => `onboarding/${userKey}`,
+  /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
+  sightings: (sourceId) => `sightings/${sourceId}`
 };
-function specs() {
-  return [
-    {
-      info: "MS-ISAC Malicious IP addresses (daily feed)",
-      org: "MS-ISAC",
-      tags: ["tlp:green", "source:ms-isac", "feed:malicious-ip", T.scan, T.bruteforce, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 1,
-      lastSeenDays: 0.5,
-      ids: 1,
-      attrs: [{ type: "ip-dst", category: "Network activity", count: 140, gen: (r) => ip(r) }],
-      extra: [
-        ...OBSERVED_SCANNERS.slice(0, 10).map((v) => ({ type: "ip-src", category: "Network activity", value: v })),
-        { type: "ip-dst", category: "Network activity", value: "8.8.8.8" },
-        { type: "ip-dst", category: "Network activity", value: "192.168.10.24" }
-      ]
-    },
-    {
-      info: "MS-ISAC Malicious Domains (daily feed)",
-      org: "MS-ISAC",
-      tags: ["tlp:green", "source:ms-isac", "feed:malicious-domain", T.phishLink, T.web, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 1,
-      lastSeenDays: 0.5,
-      ids: 1,
-      attrs: [{ type: "domain", category: "Network activity", count: 160, gen: (r) => domain(r) }],
-      extra: [
-        { type: "domain", category: "Network activity", value: "login.microsoftonline.com" },
-        { type: "domain", category: "Network activity", value: "www.google.com" },
-        { type: "hostname", category: "Network activity", value: "d3x1abc.cloudfront.net" }
-      ]
-    },
-    {
-      info: "AlienVault OTX reputation: scanners and brute-forcers",
-      org: "AlienVault OTX",
-      tags: ["tlp:clear", "source:alienvault-otx", "feed:reputation", T.scan, T.vulnScan, 'estimative-language:confidence-in-analytic-judgment="low"'],
-      published: true,
-      ageDays: 2,
-      lastSeenDays: 1,
-      ids: 0.85,
-      attrs: [{ type: "ip-src", category: "Network activity", count: 220, gen: (r) => ip(r) }],
-      extra: [...OBSERVED_SCANNERS.slice(6).map((v) => ({ type: "ip-src", category: "Network activity", value: v })), { type: "ip-src", category: "Network activity", value: "1.1.1.1" }]
-    },
-    {
-      info: "Emotet epoch 5 infrastructure: C2, payload URLs and loaders",
-      org: "CIRCL",
-      tags: ["tlp:amber", "malware:emotet", 'misp-galaxy:malpedia="Emotet"', 'misp-galaxy:threat-actor="Mummy Spider"', T.phishAttach, T.web, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 4,
-      lastSeenDays: 2,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst|port", category: "Network activity", count: 24, gen: (r) => `${ip(r)}|${[443, 8080, 7080, 8443][Math.floor(r() * 4)]}` },
-        { type: "url", category: "Payload delivery", count: 30, gen: (r) => `https://${domain(r)}/wp-content/${hex(r, 8)}/` },
-        { type: "sha256", category: "Payload delivery", count: 28, gen: (r) => hex(r, 64) },
-        { type: "filename|md5", category: "Payload delivery", count: 12, gen: (r) => `invoice_${Math.floor(r() * 9e3 + 1e3)}.xlsm|${hex(r, 32)}` }
-      ]
-    },
-    {
-      info: "Phishing kit targeting Microsoft 365 users (AiTM)",
-      org: "CERT-EU",
-      tags: ["tlp:amber", "phishing:aitm", T.phishLink, T.validAccts, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 3,
-      lastSeenDays: 1,
-      ids: 1,
-      attrs: [
-        { type: "url", category: "Network activity", count: 26, gen: (r) => `https://${domain(r)}/common/oauth2/${hex(r, 10)}` },
-        { type: "domain|ip", category: "Network activity", count: 14, gen: (r) => `${domain(r)}|${ip(r)}` },
-        { type: "email-src", category: "Payload delivery", count: 18, gen: (r) => `${WORDS[Math.floor(r() * WORDS.length)]}.${hex(r, 4)}@${domain(r)}` }
-      ]
-    },
-    {
-      info: "LockBit 3.0 affiliate toolkit: hashes and staging domains",
-      org: "CIRCL",
-      tags: ["tlp:amber", "ransomware:lockbit", 'misp-galaxy:ransomware="LockBit"', T.encrypt, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 6,
-      lastSeenDays: 3,
-      ids: 1,
-      attrs: [
-        { type: "sha256", category: "Payload delivery", count: 36, gen: (r) => hex(r, 64) },
-        { type: "sha1", category: "Payload delivery", count: 14, gen: (r) => hex(r, 40) },
-        { type: "domain", category: "Network activity", count: 12, gen: (r) => domain(r) }
-      ],
-      extra: [{ type: "md5", category: "Payload delivery", value: "d41d8cd98f00b204e9800998ecf8427e" }]
-    },
-    {
-      info: "Mirai variant botnet: telnet/SSH brute-force sources",
-      org: "Shadowserver",
-      tags: ["tlp:green", "malware:mirai", 'misp-galaxy:malpedia="Mirai"', T.bruteforce, T.dos, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
-      published: true,
-      ageDays: 2,
-      lastSeenDays: 0.3,
-      ids: 1,
-      attrs: [{ type: "ip-src", category: "Network activity", count: 120, gen: (r) => ip(r) }],
-      extra: OBSERVED_SCANNERS.slice(10, 14).map((v) => ({ type: "ip-src", category: "Network activity", value: v }))
-    },
-    {
-      info: "APT29 cloud credential theft infrastructure (restricted)",
-      org: "Partner CERT",
-      tags: ["tlp:red", 'misp-galaxy:threat-actor="APT29"', T.validAccts, T.web, 'estimative-language:confidence-in-analytic-judgment="high"'],
-      published: true,
-      ageDays: 5,
-      lastSeenDays: 2,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst", category: "Network activity", count: 12, gen: (r) => ip(r) },
-        { type: "domain", category: "Network activity", count: 10, gen: (r) => domain(r) }
-      ]
-    },
-    {
-      info: "QakBot takedown leftovers (2024 campaign, historic)",
-      org: "CIRCL",
-      tags: ["tlp:green", "malware:qakbot", 'misp-galaxy:malpedia="QakBot"', T.web],
-      published: true,
-      ageDays: 420,
-      lastSeenDays: 400,
-      ids: 1,
-      attrs: [
-        { type: "ip-dst", category: "Network activity", count: 40, gen: (r) => ip(r) },
-        { type: "url", category: "Network activity", count: 20, gen: (r) => `http://${domain(r)}/${hex(r, 6)}.php` }
-      ]
-    },
-    {
-      info: "Analyst draft: suspicious OAuth consent apps (unpublished)",
-      org: "Internal SOC",
-      tags: ["tlp:amber", 'workflow:state="draft"'],
-      published: false,
-      ageDays: 0.2,
-      lastSeenDays: 0.1,
-      ids: 1,
-      attrs: [{ type: "domain", category: "Network activity", count: 8, gen: (r) => domain(r) }]
-    }
-  ];
-}
-var cache = null;
-function demoCorpus(now) {
-  const day = Math.floor(now / 864e5);
-  if (cache && cache.day === day)
-    return cache;
-  const DAY = 864e5;
-  const attrs = [];
-  const events = [];
-  const all = specs();
-  all.push({
-    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
-    org: "Shadowserver",
-    tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
-    published: true,
-    ageDays: 0.1,
-    lastSeenDays: 0.05,
-    ids: 1,
-    attrs: [{ type: "ip-src", category: "Network activity", count: 30, gen: (r) => ip(r) }]
-  });
-  all.forEach((s, ei) => {
-    const isDaily = ei === all.length - 1;
-    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
-    const evUuid = uuidFrom(rnd);
-    const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
-    const lastSeen = now - s.lastSeenDays * DAY;
-    const firstSeen = now - (s.ageDays + 10) * DAY;
-    const ev = { uuid: evUuid, info: s.info, published: s.published, publish_timestamp: publishTs, Orgc: { name: s.org } };
-    const before = attrs.length;
-    const push = (type, category, value, toIds, extraTags = []) => {
-      const ar = mulberry32(Math.floor(rnd() * 1e9));
-      attrs.push({
-        uuid: uuidFrom(ar),
-        type,
-        category,
-        value,
-        to_ids: toIds,
-        timestamp: String(Math.floor((lastSeen - ar() * DAY * 0.5) / 1e3)),
-        first_seen: new Date(firstSeen + ar() * DAY * 3).toISOString(),
-        last_seen: new Date(lastSeen - ar() * DAY * 0.4).toISOString(),
-        Event: ev,
-        Tag: [...s.tags, ...extraTags].map((name) => ({ name }))
-      });
-    };
-    for (const a of s.attrs)
-      for (let i = 0; i < a.count; i++)
-        push(a.type, a.category, a.gen(rnd, i), rnd() < s.ids);
-    for (const x of s.extra ?? [])
-      push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
-    events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
-  });
-  cache = { day, attrs, events };
-  return cache;
-}
-function asList(v) {
-  if (v === void 0 || v === null)
-    return [];
-  return Array.isArray(v) ? v.map(String) : [String(v)];
-}
-function demoRestSearch(body, now) {
-  const { attrs } = demoCorpus(now);
-  const types = new Set(asList(body.type));
-  const tags = body.tags ?? {};
-  const or = (tags.OR ?? []).map((t) => t.toLowerCase());
-  const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
-  const pubCut = Number(body.publish_timestamp ?? 0);
-  let rows = attrs.filter((a) => {
-    if (types.size && !types.has(a.type))
-      return false;
-    if (body.published === true && !a.Event?.published)
-      return false;
-    if (body.to_ids === true && !a.to_ids)
-      return false;
-    if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
-      return false;
-    const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
-    if (or.length && !or.some((t) => tn.includes(t)))
-      return false;
-    if (not.length && not.some((t) => tn.includes(t)))
-      return false;
-    return true;
-  });
-  if (body.includeWarninglistHits) {
-    rows = rows.map((a) => {
-      for (const p of explode(a.type, a.value)) {
-        const wl = warninglistHit(p.bucket, p.indicator);
-        if (wl)
-          return { ...a, warnings: [{ warninglist_name: wl }] };
-      }
-      return a;
-    });
-  }
-  const limit = Number(body.limit ?? 0);
-  const page = Number(body.page ?? 1);
-  if (limit > 0)
-    rows = rows.slice((page - 1) * limit, page * limit);
-  return { response: { Attribute: rows } };
-}
+var RESET_FIXED = [K.sources, K.profiles, K.hunts, K.runIndex, K.audit];
 
-// backend/neterr.ts
-function netReason(err) {
-  if (!(err instanceof Error))
-    return String(err);
-  const e = err;
-  const code = e.code ?? e.cause?.code ?? "";
-  switch (code) {
-    case "ERR_APP_BROKER_REDIRECT":
-      return "the server answered with a redirect, and the Cribl app platform does not follow redirects; use the final URL";
-    case "ERR_APP_BROKER_ENCODING":
-      return "the server sent a compressed response, which the Cribl app platform does not accept";
-    case "ERR_APP_BROKER_TLS":
-      return "TLS handshake or certificate check failed";
-    case "ENOTFOUND":
-    case "EAI_AGAIN":
-      return "host name could not be resolved";
-    case "ECONNREFUSED":
-      return "connection refused";
-    case "ECONNRESET":
-      return "connection reset by the server";
-    case "ETIMEDOUT":
-      return "timed out";
-    default:
-      return code ? `${e.message}, ${code}${e.syscall ? ` ${e.syscall}` : ""}` : e.message;
-  }
-}
+// shared/kvlimits.ts
+var KV_MAX_VALUE = 100 * 1024;
+var KV_SAFE_VALUE = 90 * 1024;
+var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
 
-// backend/misp.ts
-var HEADERS = { accept: "application/json", "content-type": "application/json" };
-var MispError = class extends Error {
-  constructor(message, status) {
+// backend/errors.ts
+var UpstreamError = class extends Error {
+  constructor(message, status = 0) {
     super(message);
     this.status = status;
+    this.name = new.target.name;
   }
 };
-function explain(status, body) {
-  if (status === 403)
-    return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
-  if (status === 404)
-    return "MISP route not found (404). Check the base URL.";
-  if (status === 405)
-    return `MISP rejected the request (405): ${body.slice(0, 200)}`;
-  if (status === 429)
-    return "MISP rate limit reached (429). The next run will retry.";
-  if (status === 0)
-    return "Could not reach MISP. Is the host authorized in App Settings > External API Access, and is it reachable from Cribl.Cloud?";
-  return `MISP returned ${status}: ${body.slice(0, 200)}`;
+var HttpError = class extends UpstreamError {
+};
+var MispError = class extends UpstreamError {
+};
+var TaxiiError = class extends UpstreamError {
+};
+var FeedError = class extends UpstreamError {
+};
+
+// backend/platform.ts
+var API = "/api/v1";
+function readableBody(body) {
+  const pre = /<pre>([\s\S]*?)<\/pre>/i.exec(body)?.[1];
+  const text = (pre ?? body).replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+  return text.split(" at ")[0].slice(0, 240);
 }
-async function mispFetch(src, path, init = {}) {
-  if (!src.url)
-    throw new MispError("Source has no URL", 400);
-  let res;
-  try {
-    res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
-  } catch (err) {
-    throw new MispError(`${explain(0, "")} (${netReason(err)})`, 0);
+function errorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+var NOT_SENT = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ERR_APP_BROKER_REQUEST"]);
+var MAYBE_SENT = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ERR_APP_BROKER_RESPONSE"]);
+var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
+var TRANSPORT_RETRIES = 2;
+var TRANSPORT_BACKOFF_MS = 1500;
+var RATE_LIMIT_RETRIES = 3;
+function retryable(code, init) {
+  if (code && NOT_SENT.has(code))
+    return true;
+  const repeatable = init.idempotent || IDEMPOTENT.has((init.method ?? "GET").toUpperCase());
+  return repeatable && (!code || MAYBE_SENT.has(code));
+}
+async function send(path, init) {
+  const { idempotent: _ignored, ...req } = init;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(`${API}${path}`, req);
+    } catch (err) {
+      const code = err?.code;
+      if (attempt < TRANSPORT_RETRIES && retryable(code, init)) {
+        await sleep(TRANSPORT_BACKOFF_MS * (attempt + 1));
+        continue;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${msg}${code ? ` [${code}]` : ""}`, 0);
+    }
   }
-  const text = await res.text();
-  if (!res.ok)
-    throw new MispError(explain(res.status, text), res.status);
+}
+async function call(path, init = {}) {
+  let res = await send(path, init);
+  for (let attempt = 0; res.status === 429 && attempt < RATE_LIMIT_RETRIES; attempt++) {
+    const ra = Number(res.headers.get("retry-after"));
+    await sleep(Number.isFinite(ra) && ra > 0 ? Math.min(ra, 20) * 1e3 : 3e3 * (attempt + 1));
+    res = await send(path, init);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const hint = res.status === 403 ? " (not allowed by the app policies)" : res.status === 413 ? " (request too large)" : "";
+    throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${res.status}${hint} ${readableBody(body)}`.trim(), res.status);
+  }
+  return res;
+}
+function kvPath(key) {
+  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
+}
+async function kvGetJson(key, fallback) {
   try {
+    const res = await call(kvPath(key));
+    const text = await res.text();
+    if (!text)
+      return fallback;
     return JSON.parse(text);
-  } catch {
-    throw new MispError("MISP returned non-JSON. Is the URL the MISP base URL?", res.status);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404)
+      return fallback;
+    throw err;
   }
 }
-async function searchAttributes(src, body, now) {
-  const data = src.kind === "demo" ? demoRestSearch(body, now) : await mispFetch(src, "/attributes/restSearch", { method: "POST", body: JSON.stringify(body) });
-  const r = data?.response;
-  if (Array.isArray(r))
-    return r;
-  return r?.Attribute ?? [];
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
+
+// backend/config.ts
+async function loadConfig() {
+  const [sources, profiles] = await Promise.all([kvGetJson(K.sources, []), kvGetJson(K.profiles, [])]);
+  return { sources, profiles };
+}
+
+// shared/deploy.ts
+var PENDING_KEY = K.pending;
 
 // shared/stix.ts
 var TLP_BY_ID = {
@@ -1187,6 +946,10 @@ function mispMeta(labels) {
   }
   return out;
 }
+function stixTime(t) {
+  const ms = typeof t === "string" ? Date.parse(t) : NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
 function stixToAttributes(objects, now) {
   const byId = /* @__PURE__ */ new Map();
   const byType = {};
@@ -1195,7 +958,7 @@ function stixToAttributes(objects, now) {
       continue;
     byType[o.type] = (byType[o.type] ?? 0) + 1;
     const prev = byId.get(o.id);
-    if (!prev || String(o.modified ?? "") >= String(prev.modified ?? ""))
+    if (!prev || stixTime(o.modified) >= stixTime(prev.modified))
       byId.set(o.id, o);
   }
   const all = [...byId.values()];
@@ -1359,7 +1122,7 @@ function scoItems(sco2, resolve) {
       return Object.entries(sco2.hashes ?? {}).map(([k, h]) => ({ t: HASH_TYPES[k.toLowerCase()], h })).filter((x) => x.t && typeof x.h === "string").map((x) => ({ type: x.t, value: x.h.toLowerCase() }));
     case "network-traffic": {
       const dst = resolve(sco2.dst_ref);
-      return dst ? scoItems(dst, resolve).map((i) => i.type === "ip-dst" ? i : i) : [];
+      return dst ? scoItems(dst, resolve) : [];
     }
     default:
       return [];
@@ -1427,6 +1190,371 @@ function uuidv5(name, namespace = NAMESPACE) {
   h[8] = h[8] & 63 | 128;
   const hex2 = [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
   return `${hex2.slice(0, 8)}-${hex2.slice(8, 12)}-${hex2.slice(12, 16)}-${hex2.slice(16, 20)}-${hex2.slice(20)}`;
+}
+
+// shared/demo.ts
+var OBSERVED_SCANNERS = [
+  "64.205.72.85",
+  "64.205.72.182",
+  "86.38.187.252",
+  "185.216.145.177",
+  "193.32.209.247",
+  "69.5.169.203",
+  "31.14.254.82",
+  "194.50.235.142",
+  "193.176.31.158",
+  "5.226.140.104",
+  "81.19.216.76",
+  "45.133.173.130",
+  "89.21.67.184",
+  "89.37.172.151",
+  "195.206.182.194",
+  "5.252.83.160"
+];
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = a + 1831565813 >>> 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function uuidFrom(rnd) {
+  const h = () => Math.floor(rnd() * 65536).toString(16).padStart(4, "0");
+  return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
+}
+function hex(rnd, len) {
+  let s = "";
+  while (s.length < len)
+    s += Math.floor(rnd() * 16).toString(16);
+  return s;
+}
+var WORDS = ["secure", "login", "update", "account", "verify", "cloud", "portal", "drive", "docs", "invoice", "billing", "auth", "cdn", "sync", "mail", "support", "office", "files", "share", "service", "online", "access", "id", "pay", "check"];
+var TLDS = ["top", "xyz", "click", "online", "info", "site", "live", "shop", "icu", "buzz", "cyou", "monster"];
+function domain(rnd) {
+  const w = () => WORDS[Math.floor(rnd() * WORDS.length)];
+  const n = Math.floor(rnd() * 900 + 100);
+  return `${w()}-${w()}${n}.${TLDS[Math.floor(rnd() * TLDS.length)]}`;
+}
+function ip(rnd) {
+  const firsts = [5, 23, 31, 37, 45, 46, 62, 77, 78, 79, 80, 81, 85, 87, 89, 91, 92, 93, 94, 95, 103, 104, 107, 109, 141, 146, 147, 149, 154, 156, 162, 176, 178, 179, 185, 188, 193, 194, 195, 212, 213, 217];
+  const a = firsts[Math.floor(rnd() * firsts.length)];
+  return `${a}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 254) + 1}.${Math.floor(rnd() * 253) + 2}`;
+}
+var T = {
+  scan: 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
+  vulnScan: 'misp-galaxy:mitre-attack-pattern="Vulnerability Scanning - T1595.002"',
+  bruteforce: 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
+  phishAttach: 'misp-galaxy:mitre-attack-pattern="Spearphishing Attachment - T1566.001"',
+  phishLink: 'misp-galaxy:mitre-attack-pattern="Spearphishing Link - T1566.002"',
+  web: 'misp-galaxy:mitre-attack-pattern="Web Protocols - T1071.001"',
+  ingress: 'misp-galaxy:mitre-attack-pattern="Ingress Tool Transfer - T1105"',
+  encrypt: 'misp-galaxy:mitre-attack-pattern="Data Encrypted for Impact - T1486"',
+  dos: 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
+  validAccts: 'misp-galaxy:mitre-attack-pattern="Valid Accounts - T1078"'
+};
+function specs() {
+  return [
+    {
+      info: "MS-ISAC Malicious IP addresses (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-ip", T.scan, T.bruteforce, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "ip-dst", category: "Network activity", count: 140, gen: (r) => ip(r) }],
+      extra: [
+        ...OBSERVED_SCANNERS.slice(0, 10).map((v) => ({ type: "ip-src", category: "Network activity", value: v })),
+        { type: "ip-dst", category: "Network activity", value: "8.8.8.8" },
+        { type: "ip-dst", category: "Network activity", value: "192.168.10.24" }
+      ]
+    },
+    {
+      info: "MS-ISAC Malicious Domains (daily feed)",
+      org: "MS-ISAC",
+      tags: ["tlp:green", "source:ms-isac", "feed:malicious-domain", T.phishLink, T.web, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 1,
+      lastSeenDays: 0.5,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 160, gen: (r) => domain(r) }],
+      extra: [
+        { type: "domain", category: "Network activity", value: "login.microsoftonline.com" },
+        { type: "domain", category: "Network activity", value: "www.google.com" },
+        { type: "hostname", category: "Network activity", value: "d3x1abc.cloudfront.net" }
+      ]
+    },
+    {
+      info: "AlienVault OTX reputation: scanners and brute-forcers",
+      org: "AlienVault OTX",
+      tags: ["tlp:clear", "source:alienvault-otx", "feed:reputation", T.scan, T.vulnScan, 'estimative-language:confidence-in-analytic-judgment="low"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 1,
+      ids: 0.85,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 220, gen: (r) => ip(r) }],
+      extra: [...OBSERVED_SCANNERS.slice(6).map((v) => ({ type: "ip-src", category: "Network activity", value: v })), { type: "ip-src", category: "Network activity", value: "1.1.1.1" }]
+    },
+    {
+      info: "Emotet epoch 5 infrastructure: C2, payload URLs and loaders",
+      org: "CIRCL",
+      tags: ["tlp:amber", "malware:emotet", 'misp-galaxy:malpedia="Emotet"', 'misp-galaxy:threat-actor="Mummy Spider"', T.phishAttach, T.web, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 4,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst|port", category: "Network activity", count: 24, gen: (r) => `${ip(r)}|${[443, 8080, 7080, 8443][Math.floor(r() * 4)]}` },
+        { type: "url", category: "Payload delivery", count: 30, gen: (r) => `https://${domain(r)}/wp-content/${hex(r, 8)}/` },
+        { type: "sha256", category: "Payload delivery", count: 28, gen: (r) => hex(r, 64) },
+        { type: "filename|md5", category: "Payload delivery", count: 12, gen: (r) => `invoice_${Math.floor(r() * 9e3 + 1e3)}.xlsm|${hex(r, 32)}` }
+      ]
+    },
+    {
+      info: "Phishing kit targeting Microsoft 365 users (AiTM)",
+      org: "CERT-EU",
+      tags: ["tlp:amber", "phishing:aitm", T.phishLink, T.validAccts, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 3,
+      lastSeenDays: 1,
+      ids: 1,
+      attrs: [
+        { type: "url", category: "Network activity", count: 26, gen: (r) => `https://${domain(r)}/common/oauth2/${hex(r, 10)}` },
+        { type: "domain|ip", category: "Network activity", count: 14, gen: (r) => `${domain(r)}|${ip(r)}` },
+        { type: "email-src", category: "Payload delivery", count: 18, gen: (r) => `${WORDS[Math.floor(r() * WORDS.length)]}.${hex(r, 4)}@${domain(r)}` }
+      ]
+    },
+    {
+      info: "LockBit 3.0 affiliate toolkit: hashes and staging domains",
+      org: "CIRCL",
+      tags: ["tlp:amber", "ransomware:lockbit", 'misp-galaxy:ransomware="LockBit"', T.encrypt, T.ingress, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 6,
+      lastSeenDays: 3,
+      ids: 1,
+      attrs: [
+        { type: "sha256", category: "Payload delivery", count: 36, gen: (r) => hex(r, 64) },
+        { type: "sha1", category: "Payload delivery", count: 14, gen: (r) => hex(r, 40) },
+        { type: "domain", category: "Network activity", count: 12, gen: (r) => domain(r) }
+      ],
+      extra: [{ type: "md5", category: "Payload delivery", value: "d41d8cd98f00b204e9800998ecf8427e" }]
+    },
+    {
+      info: "Mirai variant botnet: telnet/SSH brute-force sources",
+      org: "Shadowserver",
+      tags: ["tlp:green", "malware:mirai", 'misp-galaxy:malpedia="Mirai"', T.bruteforce, T.dos, 'estimative-language:confidence-in-analytic-judgment="moderate"'],
+      published: true,
+      ageDays: 2,
+      lastSeenDays: 0.3,
+      ids: 1,
+      attrs: [{ type: "ip-src", category: "Network activity", count: 120, gen: (r) => ip(r) }],
+      extra: OBSERVED_SCANNERS.slice(10, 14).map((v) => ({ type: "ip-src", category: "Network activity", value: v }))
+    },
+    {
+      info: "APT29 cloud credential theft infrastructure (restricted)",
+      org: "Partner CERT",
+      tags: ["tlp:red", 'misp-galaxy:threat-actor="APT29"', T.validAccts, T.web, 'estimative-language:confidence-in-analytic-judgment="high"'],
+      published: true,
+      ageDays: 5,
+      lastSeenDays: 2,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 12, gen: (r) => ip(r) },
+        { type: "domain", category: "Network activity", count: 10, gen: (r) => domain(r) }
+      ]
+    },
+    {
+      info: "QakBot takedown leftovers (2024 campaign, historic)",
+      org: "CIRCL",
+      tags: ["tlp:green", "malware:qakbot", 'misp-galaxy:malpedia="QakBot"', T.web],
+      published: true,
+      ageDays: 420,
+      lastSeenDays: 400,
+      ids: 1,
+      attrs: [
+        { type: "ip-dst", category: "Network activity", count: 40, gen: (r) => ip(r) },
+        { type: "url", category: "Network activity", count: 20, gen: (r) => `http://${domain(r)}/${hex(r, 6)}.php` }
+      ]
+    },
+    {
+      info: "Analyst draft: suspicious OAuth consent apps (unpublished)",
+      org: "Internal SOC",
+      tags: ["tlp:amber", 'workflow:state="draft"'],
+      published: false,
+      ageDays: 0.2,
+      lastSeenDays: 0.1,
+      ids: 1,
+      attrs: [{ type: "domain", category: "Network activity", count: 8, gen: (r) => domain(r) }]
+    }
+  ];
+}
+var cache = null;
+function demoCorpus(now) {
+  const day = Math.floor(now / 864e5);
+  if (cache && cache.day === day)
+    return cache;
+  const DAY = 864e5;
+  const attrs = [];
+  const events = [];
+  const all = specs();
+  all.push({
+    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
+    org: "Shadowserver",
+    tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
+    published: true,
+    ageDays: 0.1,
+    lastSeenDays: 0.05,
+    ids: 1,
+    attrs: [{ type: "ip-src", category: "Network activity", count: 30, gen: (r) => ip(r) }]
+  });
+  all.forEach((s, ei) => {
+    const isDaily = ei === all.length - 1;
+    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
+    const evUuid = uuidFrom(rnd);
+    const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
+    const lastSeen = now - s.lastSeenDays * DAY;
+    const firstSeen = now - (s.ageDays + 10) * DAY;
+    const ev = { uuid: evUuid, info: s.info, published: s.published, publish_timestamp: publishTs, Orgc: { name: s.org } };
+    const before = attrs.length;
+    const push = (type, category, value, toIds, extraTags = []) => {
+      const ar = mulberry32(Math.floor(rnd() * 1e9));
+      attrs.push({
+        uuid: uuidFrom(ar),
+        type,
+        category,
+        value,
+        to_ids: toIds,
+        timestamp: String(Math.floor((lastSeen - ar() * DAY * 0.5) / 1e3)),
+        first_seen: new Date(firstSeen + ar() * DAY * 3).toISOString(),
+        last_seen: new Date(lastSeen - ar() * DAY * 0.4).toISOString(),
+        Event: ev,
+        Tag: [...s.tags, ...extraTags].map((name) => ({ name }))
+      });
+    };
+    for (const a of s.attrs)
+      for (let i = 0; i < a.count; i++)
+        push(a.type, a.category, a.gen(rnd, i), rnd() < s.ids);
+    for (const x of s.extra ?? [])
+      push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
+    events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
+  });
+  cache = { day, attrs, events };
+  return cache;
+}
+function asList(v) {
+  if (v === void 0 || v === null)
+    return [];
+  return Array.isArray(v) ? v.map(String) : [String(v)];
+}
+function demoRestSearch(body, now) {
+  const { attrs } = demoCorpus(now);
+  const types = new Set(asList(body.type));
+  const tags = body.tags ?? {};
+  const or = (tags.OR ?? []).map((t) => t.toLowerCase());
+  const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
+  const pubCut = Number(body.publish_timestamp ?? 0);
+  let rows = attrs.filter((a) => {
+    if (types.size && !types.has(a.type))
+      return false;
+    if (body.published === true && !a.Event?.published)
+      return false;
+    if (body.to_ids === true && !a.to_ids)
+      return false;
+    if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
+    if (or.length && !or.some((t) => tn.includes(t)))
+      return false;
+    if (not.length && not.some((t) => tn.includes(t)))
+      return false;
+    return true;
+  });
+  if (body.includeWarninglistHits) {
+    rows = rows.map((a) => {
+      for (const p of explode(a.type, a.value)) {
+        const wl = warninglistHit(p.bucket, p.indicator);
+        if (wl)
+          return { ...a, warnings: [{ warninglist_name: wl }] };
+      }
+      return a;
+    });
+  }
+  const limit = Number(body.limit ?? 0);
+  const page = Number(body.page ?? 1);
+  if (limit > 0)
+    rows = rows.slice((page - 1) * limit, page * limit);
+  return { response: { Attribute: rows } };
+}
+
+// backend/neterr.ts
+function netReason(err) {
+  if (!(err instanceof Error))
+    return String(err);
+  const e = err;
+  const code = e.code ?? e.cause?.code ?? "";
+  switch (code) {
+    case "ERR_APP_BROKER_REDIRECT":
+      return "the server answered with a redirect, and the Cribl app platform does not follow redirects; use the final URL";
+    case "ERR_APP_BROKER_ENCODING":
+      return "the server sent a compressed response, which the Cribl app platform does not accept";
+    case "ERR_APP_BROKER_TLS":
+      return "TLS handshake or certificate check failed";
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "host name could not be resolved";
+    case "ECONNREFUSED":
+      return "connection refused";
+    case "ECONNRESET":
+      return "connection reset by the server";
+    case "ETIMEDOUT":
+      return "timed out";
+    default:
+      return code ? `${e.message}, ${code}${e.syscall ? ` ${e.syscall}` : ""}` : e.message;
+  }
+}
+
+// backend/misp.ts
+var HEADERS = { accept: "application/json", "content-type": "application/json" };
+function explain(status, body) {
+  if (status === 403)
+    return "MISP refused the request (403). Check the API key, its expiry, IP restrictions and the account role.";
+  if (status === 404)
+    return "MISP route not found (404). Check the base URL.";
+  if (status === 405)
+    return `MISP rejected the request (405): ${body.slice(0, 200)}`;
+  if (status === 429)
+    return "MISP rate limit reached (429). The next run will retry.";
+  if (status === 0)
+    return "Could not reach MISP. Is the host authorized in App Settings > External API Access, and is it reachable from Cribl.Cloud?";
+  return `MISP returned ${status}: ${body.slice(0, 200)}`;
+}
+async function mispFetch(src, path, init = {}) {
+  if (!src.url)
+    throw new MispError("Source has no URL", 400);
+  let res;
+  try {
+    res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
+  } catch (err) {
+    throw new MispError(`${explain(0, "")} (${netReason(err)})`, 0);
+  }
+  const text = await res.text();
+  if (!res.ok)
+    throw new MispError(explain(res.status, text), res.status);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new MispError("MISP returned non-JSON. Is the URL the MISP base URL?", res.status);
+  }
+}
+async function searchAttributes(src, body, now) {
+  const data = src.kind === "demo" ? demoRestSearch(body, now) : await mispFetch(src, "/attributes/restSearch", { method: "POST", body: JSON.stringify(body) });
+  const r = data?.response;
+  if (Array.isArray(r))
+    return r;
+  return r?.Attribute ?? [];
 }
 
 // shared/demoTaxii.ts
@@ -1697,12 +1825,6 @@ function demoStixBundle(now) {
 // backend/taxii.ts
 var ACCEPT_21 = "application/taxii+json;version=2.1";
 var STIX_20 = "application/vnd.oasis.stix+json; version=2.0";
-var TaxiiError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
 function explain2(status, body, what) {
   if (status === 401 || status === 403)
     return `${what} refused the request (${status}). Check the credentials and that this account can read the collection.`;
@@ -1769,7 +1891,7 @@ async function fetchStixObjects(src, opts) {
     let start = 0;
     for (; pages < opts.maxPages; pages++) {
       if (Date.now() > opts.deadline)
-        return { objects, pages, complete: false };
+        return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
       const q = opts.addedAfter ? `?added_after=${encodeURIComponent(opts.addedAfter)}` : "";
       const r = await tfetch(`${objectsUrl}${q}`, { accept: STIX_20, headers: { range: `items ${start}-${start + limit - 1}` } });
       const got = objectsFromJson(r.data);
@@ -1781,13 +1903,13 @@ async function fetchStixObjects(src, opts) {
         return { objects, pages: pages + 1, complete: true };
       await pause(400);
     }
-    return { objects, pages, complete: false };
+    return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
   }
   let next;
   let addedAfter = opts.addedAfter;
   for (; pages < opts.maxPages; pages++) {
     if (Date.now() > opts.deadline)
-      return { objects, pages, complete: false };
+      return { objects, pages, complete: false, reason: "The time budget ran out; narrow the profile's time window or raise the page size." };
     const params = new URLSearchParams({ limit: String(limit) });
     if (addedAfter)
       params.set("added_after", addedAfter);
@@ -1803,13 +1925,13 @@ async function fetchStixObjects(src, opts) {
     else {
       const last2 = r.headers.get("x-taxii-date-added-last");
       if (!last2 || last2 === addedAfter)
-        return { objects, pages: pages + 1, complete: true };
+        return { objects, pages: pages + 1, complete: false, reason: "The server reported more objects but gave no next page or a later X-TAXII-Date-Added-Last, so paging could not continue." };
       addedAfter = last2;
       next = void 0;
     }
     await pause(300);
   }
-  return { objects, pages, complete: false };
+  return { objects, pages, complete: false, reason: `Stopped at the page limit (${opts.maxPages}).` };
 }
 
 // shared/feeds.ts
@@ -2050,8 +2172,6 @@ async function pace() {
     await new Promise((r) => setTimeout(r, wait));
   last = Date.now();
 }
-var FeedError = class extends Error {
-};
 function explain3(status, body, preset) {
   const who = `${preset.name} (${preset.provider})`;
   if (status === 0)
@@ -2191,108 +2311,38 @@ async function fetchFeeds(src, o) {
   return { attrs, stats };
 }
 
-// shared/kvlimits.ts
-var KV_MAX_VALUE = 100 * 1024;
-var KV_SAFE_VALUE = 90 * 1024;
-var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
-
-// backend/platform.ts
-var API = "/api/v1";
-var HttpError = class extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-};
-function readableBody(body) {
-  const pre = /<pre>([\s\S]*?)<\/pre>/i.exec(body)?.[1];
-  const text = (pre ?? body).replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-  return text.split(" at ")[0].slice(0, 240);
-}
-var TRANSIENT = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ERR_APP_BROKER_REQUEST", "ERR_APP_BROKER_RESPONSE"]);
-async function send(path, init) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await fetch(`${API}${path}`, init);
-    } catch (err) {
-      const code = err?.code;
-      if (attempt < 2 && (!code || TRANSIENT.has(code))) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-        continue;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${msg}${code ? ` [${code}]` : ""}`, 0);
-    }
-  }
-}
-async function call(path, init = {}) {
-  let res = await send(path, init);
-  for (let attempt = 0; res.status === 429 && attempt < 3; attempt++) {
-    const ra = Number(res.headers.get("retry-after"));
-    await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 20) * 1e3 : 3e3 * (attempt + 1)));
-    res = await send(path, init);
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const hint = res.status === 403 ? " (not allowed by the app policies)" : res.status === 413 ? " (request too large)" : "";
-    throw new HttpError(`${init.method ?? "GET"} ${path.split("?")[0]} \u2192 ${res.status}${hint} ${readableBody(body)}`.trim(), res.status);
-  }
-  return res;
-}
-function kvPath(key) {
-  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
-}
-async function kvGetJson(key, fallback) {
-  try {
-    const res = await call(kvPath(key));
-    const text = await res.text();
-    if (!text)
-      return fallback;
-    return JSON.parse(text);
-  } catch (err) {
-    if (err instanceof HttpError && err.status === 404)
-      return fallback;
-    throw err;
-  }
-}
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
-
 // backend/engine.ts
 var PAGE_SIZE = 1e3;
 var MAX_PAGES = 200;
-var K = {
-  sources: "cfg/sources",
-  profiles: "cfg/profiles",
-  state: (pid) => `state/${pid}`,
-  snapIndex: (pid) => `snap/${pid}/index`,
-  snapChunk: (pid, n) => `snap/${pid}/${n}`,
-  hashChunk: (pid, n) => `snaphash/${pid}/${n}`,
-  runIndex: "runs/index",
-  run: (id) => `runs/${id}`,
-  audit: "audit"
+var IncompleteReadError = class extends Error {
 };
-async function fetchAll(src, profile, ctx, maxPages = MAX_PAGES) {
+async function fetchAll(src, profile, ctx, opts = {}) {
+  const maxPages = opts.maxPages ?? MAX_PAGES;
+  const preview = !!opts.preview;
   const cutoff = profile.filters.publishedWithinDays > 0 ? Math.floor((ctx.now - profile.filters.publishedWithinDays * 864e5) / 1e3) : void 0;
   if (src.kind === "feeds") {
-    const preview = maxPages < MAX_PAGES;
     const r = await fetchFeeds(src, { now: ctx.now, cutoff, deadline: ctx.deadline, log: ctx.log, maxEvents: preview ? Math.min(maxPages, src.feeds?.maxEvents ?? 40) : void 0, partialOk: preview });
     ctx.log(`Fetched ${r.attrs.length} indicator(s) from ${r.stats.filter((s) => s.requests).length} public feed(s) in ${r.stats.reduce((n, s) => n + s.requests, 0)} request(s)`);
     return r.attrs;
   }
   if (isStixSource(src)) {
     const r = await fetchStixObjects(src, { addedAfter: cutoff ? new Date(cutoff * 1e3).toISOString() : void 0, maxPages, deadline: ctx.deadline, now: ctx.now, log: ctx.log });
-    if (!r.complete && maxPages === MAX_PAGES)
-      throw new Error(`Read ${r.pages} page(s) (${r.objects.length} objects) before the time budget ran out; lookups were left unchanged. Narrow the profile's time window or increase the page size.`);
+    if (!r.complete && !preview) {
+      throw new IncompleteReadError(`Read ${r.pages} page(s) (${r.objects.length} objects) but the collection has more; lookups were left unchanged. ${r.reason ?? "Narrow the profile's time window."}`);
+    }
     const { attrs, stats } = stixToAttributes(r.objects, ctx.now);
     ctx.log(`Fetched ${stats.objects} STIX object(s) in ${r.pages} page(s) from ${src.name}: ${stats.indicators} indicator(s), ${stats.observables} observable(s), ${stats.unsupported} pattern(s) a lookup cannot express`);
     return attrs;
   }
   const all = [];
-  for (let page = 1; page <= maxPages; page++) {
+  for (let page = 1; ; page++) {
+    if (page > maxPages) {
+      if (preview)
+        break;
+      throw new IncompleteReadError(`MISP returned more than ${maxPages * PAGE_SIZE} attributes; lookups were left unchanged. Narrow the profile (time window, types or tags).`);
+    }
     if (Date.now() > ctx.deadline)
-      throw new Error(`Time budget reached after ${page - 1} page(s); the next run resumes with a full rebuild.`);
+      throw new IncompleteReadError(`Time budget reached after ${page - 1} page(s); lookups were left unchanged and the next run rebuilds in full.`);
     const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff), ctx.now);
     all.push(...rows);
     if (rows.length < PAGE_SIZE)
@@ -2301,15 +2351,13 @@ async function fetchAll(src, profile, ctx, maxPages = MAX_PAGES) {
   ctx.log(`Fetched ${all.length} attribute(s) from ${src.name}`);
   return all;
 }
-function curateProfile(attrs, profile, src, now) {
-  return curate(attrs, { profile, now, sourceName: src.name });
-}
-async function loadConfig() {
-  const [sources, profiles] = await Promise.all([kvGetJson(K.sources, []), kvGetJson(K.profiles, [])]);
-  return { sources, profiles };
-}
 
 // backend/preview.ts
+var PREVIEW_BUDGET_MS = 25e3;
+var DEFAULT_PAGES = 5;
+var MAX_PAGES2 = 20;
+var SAMPLE_ROWS = 200;
+var SAMPLE_SUPPRESSED = 300;
 async function onRequest(request) {
   const body = await request.json().catch(() => ({}));
   if (!body.profile)
@@ -2319,20 +2367,21 @@ async function onRequest(request) {
   if (!src)
     return json({ error: "Unknown source" }, 400);
   const now = Date.now();
+  const pages = Math.min(Math.max(1, Number(body.maxPages) || DEFAULT_PAGES), MAX_PAGES2);
   try {
-    const attrs = await fetchAll(src, body.profile, { now, log: () => void 0, deadline: now + 25e3 }, Math.min(body.maxPages ?? 5, 20));
-    const cur = curateProfile(attrs, body.profile, src, now);
+    const attrs = await fetchAll(src, body.profile, { now, log: () => void 0, deadline: now + PREVIEW_BUDGET_MS }, { maxPages: pages, preview: true });
+    const cur = curate(attrs, { profile: body.profile, now, sourceName: src.name });
     return json({
       fetched: cur.fetched,
       published: cur.iocs.length,
       byBucket: cur.byBucket,
       bySuppress: cur.bySuppress,
-      sample: cur.iocs.slice(0, 200),
-      suppressed: cur.suppressed.slice(0, 300),
-      truncated: attrs.length >= 1e3 * Math.min(body.maxPages ?? 5, 20)
+      sample: cur.iocs.slice(0, SAMPLE_ROWS),
+      suppressed: cur.suppressed.slice(0, SAMPLE_SUPPRESSED),
+      truncated: attrs.length >= PAGE_SIZE * pages
     });
   } catch (err) {
-    return json({ error: err instanceof Error ? err.message : String(err) }, 502);
+    return json({ error: errorMessage(err) }, 502);
   }
 }
 // Annotate the CommonJS export names for ESM import in node:

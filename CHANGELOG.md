@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0
+- **Strict mode is off by default** on new installs. The app still declares every Cribl API path it uses, so it also works when an admin turns Strict mode on.
+- **Cribl Detect** is now recognized from its `sec_ocsf_detection_*` datasets in Cribl Search. The `cribl-siem` pack check is gone; Detect uses the app's Search lookups.
+- **Audit trail is append-only.** Entries can no longer be deleted one by one. Clearing the trail leaves an entry recording who cleared it. Sightings are recorded once per send, under the signed-in user.
+- **Safer syncs.** Two runs of the same feed can no longer overlap (the second is skipped). A TAXII collection that stops paging early never replaces the published lookups. Changing a feed's targets always republishes. Sending sightings again is safe: indicators already sighted that day are skipped.
+- Fix: the guided setup and Sync confirmations ran the group name into the lookup file names.
+- Fix: Hunts offered to send sightings when no hit had a MISP attribute.
+- Fix: Factory reset and Remove demo data could report the wrong number of removed items.
+- Faster loading: the app's own code is now a small download, and shared libraries are cached across updates.
+- Permission removed on upgrade: GET `/m/default_search/packs/cribl-siem`.
+
 ## 1.6.0
 - **Automatic deploy (opt-in, per group).** In Guided setup › Distribute, tick "Commit and deploy … automatically after each sync" for the Stream Worker Groups and Edge Fleets you want automated. After each sync the app commits only its own lookup files there and deploys them. Other saved changes are never included, and the deploy is skipped (left for your review, with the reason) when the group has commits by others that are not deployed yet.
 - **Separate Stream and Edge reviews.** Review Stream… and Review Edge… (banner, Distribution, Settings) list every group with waiting changes; tick several and choose Commit & Deploy selected, or open Review files on one group for the full diff view.

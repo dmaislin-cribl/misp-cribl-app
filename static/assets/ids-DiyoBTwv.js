@@ -1,0 +1,1 @@
+function e(e){return`${e}${Date.now().toString(36)}${crypto.getRandomValues(new Uint32Array(1))[0].toString(36).slice(0,6)}`}export{e as t};
