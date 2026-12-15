@@ -220,10 +220,10 @@ Public threat feeds (`GET` unless noted; packaged in `config/proxies.yml`):
 | CIRCL OSINT | `www.circl.lu/doc/misp/feed-osint/` (manifest plus one JSON per event) | none |
 | Botvrij.eu | `www.botvrij.eu/data/ioclist.*` | none |
 | Feodo Tracker | `feodotracker.abuse.ch/downloads/ipblocklist.json` | none |
-| OpenPhish | `openphish.com/feed.txt` | none |
+| OpenPhish | `raw.githubusercontent.com/openphish/public_feed/…/feed.txt` | none |
 | Emerging Threats | `rules.emergingthreats.net/blockrules/compromised-ips.txt` | none |
 | C2IntelFeeds, IPsum | `raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/`, `/stamparm/ipsum/master/levels/` | none |
-| Binary Defense | `www.binarydefense.com/banlist.txt` | none |
+| Binary Defense | `binarydefense.com/banlist.txt` | none |
 | CINS Army | `cinsscore.com/list/ci-badguys.txt` | none |
 | blocklist.de | `lists.blocklist.de/lists/all.txt` | none |
 | Phishing Army | `phishing.army/download/phishing_army_blocklist.txt` | none |

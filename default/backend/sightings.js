@@ -37,6 +37,33 @@ function fitList(list, maxBytes = KV_SAFE_VALUE) {
   return out;
 }
 
+// backend/neterr.ts
+function netReason(err) {
+  if (!(err instanceof Error))
+    return String(err);
+  const e = err;
+  const code = e.code ?? e.cause?.code ?? "";
+  switch (code) {
+    case "ERR_APP_BROKER_REDIRECT":
+      return "the server answered with a redirect, and the Cribl app platform does not follow redirects; use the final URL";
+    case "ERR_APP_BROKER_ENCODING":
+      return "the server sent a compressed response, which the Cribl app platform does not accept";
+    case "ERR_APP_BROKER_TLS":
+      return "TLS handshake or certificate check failed";
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "host name could not be resolved";
+    case "ECONNREFUSED":
+      return "connection refused";
+    case "ECONNRESET":
+      return "connection reset by the server";
+    case "ETIMEDOUT":
+      return "timed out";
+    default:
+      return code ? `${e.message}, ${code}${e.syscall ? ` ${e.syscall}` : ""}` : e.message;
+  }
+}
+
 // backend/misp.ts
 var HEADERS = { accept: "application/json", "content-type": "application/json" };
 var MispError = class extends Error {
@@ -65,7 +92,7 @@ async function mispFetch(src, path, init = {}) {
   try {
     res = await fetch(`${src.url.replace(/\/$/, "")}${path}`, { ...init, headers: HEADERS });
   } catch (err) {
-    throw new MispError(`${explain(0, "")} (${err instanceof Error ? err.message : String(err)})`, 0);
+    throw new MispError(`${explain(0, "")} (${netReason(err)})`, 0);
   }
   const text = await res.text();
   if (!res.ok)
@@ -183,7 +210,7 @@ async function tfetch(url, init, what = "The TAXII server") {
   try {
     res = await fetch(url, { ...init, headers });
   } catch (err) {
-    throw new TaxiiError(`${explain2(0, "", what)} (${err instanceof Error ? err.message : String(err)})`, 0);
+    throw new TaxiiError(`${explain2(0, "", what)} (${netReason(err)})`, 0);
   }
   const text = await res.text();
   if (!res.ok && res.status !== 206)
@@ -227,10 +254,10 @@ var FEED_PRESETS = [
   { id: "circl-osint", name: "CIRCL OSINT feed", provider: "CIRCL", about: "Curated MISP events from public reports (malware, campaigns, phishing)", format: "misp-feed", urls: ["https://www.circl.lu/doc/misp/feed-osint/"], confidence: 75, size: "newest events in the time window", homepage: "https://www.circl.lu/doc/misp/feed-osint/", recommended: true },
   { id: "botvrij", name: "Botvrij.eu", provider: "Botvrij.eu", about: "OSINT indicators from public reports, by type", format: "botvrij", urls: BOTVRIJ.map((t) => `https://www.botvrij.eu/data/ioclist.${t}`), confidence: 70, size: "~100 recent indicators", homepage: "https://www.botvrij.eu/", recommended: true },
   { id: "feodo", name: "Feodo Tracker botnet C2", provider: "abuse.ch", about: "Botnet command-and-control servers (Emotet, QakBot, Pikabot \u2026)", format: "feodo", urls: ["https://feodotracker.abuse.ch/downloads/ipblocklist.json"], confidence: 85, size: "hundreds of IPs", homepage: "https://feodotracker.abuse.ch/", recommended: true },
-  { id: "openphish", name: "OpenPhish", provider: "OpenPhish", about: "Live phishing URLs (community feed)", format: "lines", urls: ["https://openphish.com/feed.txt"], confidence: 75, size: "~300 URLs", homepage: "https://openphish.com/", recommended: true },
+  { id: "openphish", name: "OpenPhish", provider: "OpenPhish", about: "Live phishing URLs (community feed)", format: "lines", urls: ["https://raw.githubusercontent.com/openphish/public_feed/refs/heads/main/feed.txt"], confidence: 75, size: "~300 URLs", homepage: "https://openphish.com/", recommended: true },
   { id: "et-compromised", name: "Emerging Threats compromised IPs", provider: "Proofpoint ET", about: "Hosts seen compromised or attacking", format: "lines", urls: ["https://rules.emergingthreats.net/blockrules/compromised-ips.txt"], confidence: 70, size: "~2k IPs", homepage: "https://rules.emergingthreats.net/", recommended: true },
   { id: "c2intel", name: "C2IntelFeeds (30 days)", provider: "C2IntelFeeds", about: "Cobalt Strike and other C2 servers found by scanning", format: "c2intel", urls: ["https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/IPC2s-30day.csv", "https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/domainC2s-30day-filter-abused.csv"], confidence: 70, size: "~1-3k IPs and domains", homepage: "https://github.com/drb-ra/C2IntelFeeds", recommended: true },
-  { id: "binarydefense", name: "Binary Defense banlist", provider: "Binary Defense", about: "Attacking IPs from their honeypots", format: "lines", urls: ["https://www.binarydefense.com/banlist.txt"], confidence: 65, size: "~700 IPs", homepage: "https://www.binarydefense.com/" },
+  { id: "binarydefense", name: "Binary Defense banlist", provider: "Binary Defense", about: "Attacking IPs from their honeypots", format: "lines", urls: ["https://binarydefense.com/banlist.txt"], confidence: 65, size: "~700 IPs", homepage: "https://www.binarydefense.com/" },
   { id: "cins", name: "CINS Army", provider: "Sentinel IPS", about: "IPs with poor reputation across their sensors", format: "lines", urls: ["https://cinsscore.com/list/ci-badguys.txt"], confidence: 60, size: "15k IPs", homepage: "https://cinsscore.com/" },
   { id: "ipsum", name: "IPsum (level 3+)", provider: "stamparm", about: "IPs listed on at least 3 public blocklists", format: "lines", urls: ["https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"], confidence: 60, size: "~15-20k IPs", homepage: "https://github.com/stamparm/ipsum" },
   { id: "blocklistde", name: "blocklist.de (all)", provider: "blocklist.de", about: "IPs reported for SSH, mail, web and other attacks in the last 48 hours", format: "lines", urls: ["https://lists.blocklist.de/lists/all.txt"], confidence: 50, size: "~25k IPs", homepage: "https://www.blocklist.de/" },

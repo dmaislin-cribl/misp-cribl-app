@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1
+- Fix: **OpenPhish** and **Binary Defense** failed with "private broker request failed". Both sites now redirect, and the Cribl app platform does not follow redirects. The app now reads their final addresses: OpenPhish from `raw.githubusercontent.com/openphish/public_feed/`, Binary Defense from `binarydefense.com`.
+- External API Access changes for admin review on upgrade: `openphish.com` removed, `www.binarydefense.com` replaced by `binarydefense.com`, `/openphish/public_feed/` path added for `raw.githubusercontent.com`.
+- Connection errors now give the real reason (redirect, compressed response, TLS, DNS, refused, timeout) instead of only "private broker request failed". This applies to MISP, TAXII and public feeds.
+
 ## 1.4.0
 - **Factory reset** (Settings): scans for everything the app created and lists it. After you type RESET it stops all syncs; deletes the app's hunt saved searches and notifications; deletes its lookups in Search, Stream and Edge (committing and deploying only those deletions); and erases every feed, connection, hunt, run record, tutorial progress and saved credential. Things the app did not create are never touched. Run it again to finish an interrupted reset.
 - New permissions for admin review on upgrade: DELETE on the app's lookups, saved searches and notifications (used only by Factory reset).

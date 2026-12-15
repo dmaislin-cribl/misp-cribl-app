@@ -51,14 +51,6 @@ feodotracker.abuse.ch:
   headers:
     allowlist: [accept]
 
-openphish.com:
-  timeout: 60000
-  paths:
-    allowlist:
-      - /feed.txt
-  headers:
-    allowlist: [accept]
-
 rules.emergingthreats.net:
   timeout: 60000
   paths:
@@ -73,10 +65,11 @@ raw.githubusercontent.com:
     allowlist:
       - /drb-ra/C2IntelFeeds/master/feeds/
       - /stamparm/ipsum/master/levels/
+      - /openphish/public_feed/
   headers:
     allowlist: [accept]
 
-www.binarydefense.com:
+binarydefense.com:
   timeout: 60000
   paths:
     allowlist:

@@ -1,6 +1,6 @@
 {
   "name": "misp-intel-bridge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "displayName": "MISP Intel Bridge",
   "description": "Bring MISP threat intelligence to every Cribl product you own: curated, scheduled IOC sync to Search, Stream and Edge lookups, guided hunts, and sightings back to MISP.",
   "author": "dmaislin-cribl",
