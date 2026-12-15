@@ -221,6 +221,27 @@ async function pushObjects(src, objects, log) {
   return totals;
 }
 
+// shared/feeds.ts
+var BOTVRIJ = ["ip-dst", "domain", "hostname", "url", "md5", "sha1", "sha256", "email-src"];
+var FEED_PRESETS = [
+  { id: "circl-osint", name: "CIRCL OSINT feed", provider: "CIRCL", about: "Curated MISP events from public reports (malware, campaigns, phishing)", format: "misp-feed", urls: ["https://www.circl.lu/doc/misp/feed-osint/"], confidence: 75, size: "newest events in the time window", homepage: "https://www.circl.lu/doc/misp/feed-osint/", recommended: true },
+  { id: "botvrij", name: "Botvrij.eu", provider: "Botvrij.eu", about: "OSINT indicators from public reports, by type", format: "botvrij", urls: BOTVRIJ.map((t) => `https://www.botvrij.eu/data/ioclist.${t}`), confidence: 70, size: "~100 recent indicators", homepage: "https://www.botvrij.eu/", recommended: true },
+  { id: "feodo", name: "Feodo Tracker botnet C2", provider: "abuse.ch", about: "Botnet command-and-control servers (Emotet, QakBot, Pikabot \u2026)", format: "feodo", urls: ["https://feodotracker.abuse.ch/downloads/ipblocklist.json"], confidence: 85, size: "hundreds of IPs", homepage: "https://feodotracker.abuse.ch/", recommended: true },
+  { id: "openphish", name: "OpenPhish", provider: "OpenPhish", about: "Live phishing URLs (community feed)", format: "lines", urls: ["https://openphish.com/feed.txt"], confidence: 75, size: "~300 URLs", homepage: "https://openphish.com/", recommended: true },
+  { id: "et-compromised", name: "Emerging Threats compromised IPs", provider: "Proofpoint ET", about: "Hosts seen compromised or attacking", format: "lines", urls: ["https://rules.emergingthreats.net/blockrules/compromised-ips.txt"], confidence: 70, size: "~2k IPs", homepage: "https://rules.emergingthreats.net/", recommended: true },
+  { id: "c2intel", name: "C2IntelFeeds (30 days)", provider: "C2IntelFeeds", about: "Cobalt Strike and other C2 servers found by scanning", format: "c2intel", urls: ["https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/IPC2s-30day.csv", "https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/domainC2s-30day-filter-abused.csv"], confidence: 70, size: "~1-3k IPs and domains", homepage: "https://github.com/drb-ra/C2IntelFeeds", recommended: true },
+  { id: "binarydefense", name: "Binary Defense banlist", provider: "Binary Defense", about: "Attacking IPs from their honeypots", format: "lines", urls: ["https://www.binarydefense.com/banlist.txt"], confidence: 65, size: "~700 IPs", homepage: "https://www.binarydefense.com/" },
+  { id: "cins", name: "CINS Army", provider: "Sentinel IPS", about: "IPs with poor reputation across their sensors", format: "lines", urls: ["https://cinsscore.com/list/ci-badguys.txt"], confidence: 60, size: "15k IPs", homepage: "https://cinsscore.com/" },
+  { id: "ipsum", name: "IPsum (level 3+)", provider: "stamparm", about: "IPs listed on at least 3 public blocklists", format: "lines", urls: ["https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"], confidence: 60, size: "~15-20k IPs", homepage: "https://github.com/stamparm/ipsum" },
+  { id: "blocklistde", name: "blocklist.de (all)", provider: "blocklist.de", about: "IPs reported for SSH, mail, web and other attacks in the last 48 hours", format: "lines", urls: ["https://lists.blocklist.de/lists/all.txt"], confidence: 50, size: "~25k IPs", homepage: "https://www.blocklist.de/" },
+  { id: "phishingarmy", name: "Phishing Army", provider: "Phishing Army", about: "Phishing domains merged from several sources", format: "lines", urls: ["https://phishing.army/download/phishing_army_blocklist.txt"], confidence: 60, size: "~150k domains (large)", homepage: "https://phishing.army/" },
+  { id: "urlhaus", name: "URLhaus recent URLs", provider: "abuse.ch", about: "Malware distribution URLs", format: "urlhaus", urls: ["https://urlhaus-api.abuse.ch/v1/urls/recent/limit/1000/"], confidence: 80, needsKey: true, size: "1,000 newest URLs", homepage: "https://urlhaus.abuse.ch/" },
+  { id: "threatfox", name: "ThreatFox IOCs", provider: "abuse.ch", about: "C2 IPs, domains, URLs and hashes tagged by malware family", format: "threatfox", urls: ["https://threatfox-api.abuse.ch/api/v1/"], confidence: 75, needsKey: true, size: "IOCs from the time window (max 7 days)", homepage: "https://threatfox.abuse.ch/" },
+  { id: "malwarebazaar", name: "MalwareBazaar recent samples", provider: "abuse.ch", about: "Hashes of malware samples submitted in the last hour", format: "malwarebazaar", urls: ["https://mb-api.abuse.ch/api/v1/"], confidence: 85, needsKey: true, size: "newest samples", homepage: "https://bazaar.abuse.ch/" }
+];
+var FEED_BY_ID = Object.fromEntries(FEED_PRESETS.map((f) => [f.id, f]));
+var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.id);
+
 // backend/platform.ts
 var API = "/api/v1";
 var HttpError = class extends Error {
@@ -314,6 +335,8 @@ async function onRequest(request) {
   const items = (body.items ?? []).slice(0, 200);
   let ok = 0;
   const errors = [];
+  if (src.kind === "feeds")
+    return json({ error: "Public feeds are read-only; sightings cannot be sent back to them." }, 400);
   if (src.kind === "stix-url" || src.kind === "demo-stix")
     return json({ error: "A STIX bundle is read-only; sightings cannot be sent back to it." }, 400);
   if (src.kind === "taxii" || src.kind === "demo-taxii") {

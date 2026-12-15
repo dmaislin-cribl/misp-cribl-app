@@ -1469,7 +1469,7 @@ function demoStixObjects(now) {
   const identities = /* @__PURE__ */ new Map();
   const reports = /* @__PURE__ */ new Map();
   const attackPatterns = /* @__PURE__ */ new Map();
-  const created = (iso) => iso ?? new Date(now - 864e5).toISOString();
+  const created = (iso2) => iso2 ?? new Date(now - 864e5).toISOString();
   const identityFor = (org) => {
     let id = identities.get(org);
     if (!id) {
@@ -1774,15 +1774,394 @@ async function fetchStixObjects(src, opts) {
     if (env.next)
       next = env.next;
     else {
-      const last = r.headers.get("x-taxii-date-added-last");
-      if (!last || last === addedAfter)
+      const last2 = r.headers.get("x-taxii-date-added-last");
+      if (!last2 || last2 === addedAfter)
         return { objects, pages: pages + 1, complete: true };
-      addedAfter = last;
+      addedAfter = last2;
       next = void 0;
     }
     await pause(300);
   }
   return { objects, pages, complete: false };
+}
+
+// shared/feeds.ts
+var BOTVRIJ = ["ip-dst", "domain", "hostname", "url", "md5", "sha1", "sha256", "email-src"];
+var FEED_PRESETS = [
+  { id: "circl-osint", name: "CIRCL OSINT feed", provider: "CIRCL", about: "Curated MISP events from public reports (malware, campaigns, phishing)", format: "misp-feed", urls: ["https://www.circl.lu/doc/misp/feed-osint/"], confidence: 75, size: "newest events in the time window", homepage: "https://www.circl.lu/doc/misp/feed-osint/", recommended: true },
+  { id: "botvrij", name: "Botvrij.eu", provider: "Botvrij.eu", about: "OSINT indicators from public reports, by type", format: "botvrij", urls: BOTVRIJ.map((t) => `https://www.botvrij.eu/data/ioclist.${t}`), confidence: 70, size: "~100 recent indicators", homepage: "https://www.botvrij.eu/", recommended: true },
+  { id: "feodo", name: "Feodo Tracker botnet C2", provider: "abuse.ch", about: "Botnet command-and-control servers (Emotet, QakBot, Pikabot \u2026)", format: "feodo", urls: ["https://feodotracker.abuse.ch/downloads/ipblocklist.json"], confidence: 85, size: "hundreds of IPs", homepage: "https://feodotracker.abuse.ch/", recommended: true },
+  { id: "openphish", name: "OpenPhish", provider: "OpenPhish", about: "Live phishing URLs (community feed)", format: "lines", urls: ["https://openphish.com/feed.txt"], confidence: 75, size: "~300 URLs", homepage: "https://openphish.com/", recommended: true },
+  { id: "et-compromised", name: "Emerging Threats compromised IPs", provider: "Proofpoint ET", about: "Hosts seen compromised or attacking", format: "lines", urls: ["https://rules.emergingthreats.net/blockrules/compromised-ips.txt"], confidence: 70, size: "~2k IPs", homepage: "https://rules.emergingthreats.net/", recommended: true },
+  { id: "c2intel", name: "C2IntelFeeds (30 days)", provider: "C2IntelFeeds", about: "Cobalt Strike and other C2 servers found by scanning", format: "c2intel", urls: ["https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/IPC2s-30day.csv", "https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/domainC2s-30day-filter-abused.csv"], confidence: 70, size: "~1-3k IPs and domains", homepage: "https://github.com/drb-ra/C2IntelFeeds", recommended: true },
+  { id: "binarydefense", name: "Binary Defense banlist", provider: "Binary Defense", about: "Attacking IPs from their honeypots", format: "lines", urls: ["https://www.binarydefense.com/banlist.txt"], confidence: 65, size: "~700 IPs", homepage: "https://www.binarydefense.com/" },
+  { id: "cins", name: "CINS Army", provider: "Sentinel IPS", about: "IPs with poor reputation across their sensors", format: "lines", urls: ["https://cinsscore.com/list/ci-badguys.txt"], confidence: 60, size: "15k IPs", homepage: "https://cinsscore.com/" },
+  { id: "ipsum", name: "IPsum (level 3+)", provider: "stamparm", about: "IPs listed on at least 3 public blocklists", format: "lines", urls: ["https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"], confidence: 60, size: "~15-20k IPs", homepage: "https://github.com/stamparm/ipsum" },
+  { id: "blocklistde", name: "blocklist.de (all)", provider: "blocklist.de", about: "IPs reported for SSH, mail, web and other attacks in the last 48 hours", format: "lines", urls: ["https://lists.blocklist.de/lists/all.txt"], confidence: 50, size: "~25k IPs", homepage: "https://www.blocklist.de/" },
+  { id: "phishingarmy", name: "Phishing Army", provider: "Phishing Army", about: "Phishing domains merged from several sources", format: "lines", urls: ["https://phishing.army/download/phishing_army_blocklist.txt"], confidence: 60, size: "~150k domains (large)", homepage: "https://phishing.army/" },
+  { id: "urlhaus", name: "URLhaus recent URLs", provider: "abuse.ch", about: "Malware distribution URLs", format: "urlhaus", urls: ["https://urlhaus-api.abuse.ch/v1/urls/recent/limit/1000/"], confidence: 80, needsKey: true, size: "1,000 newest URLs", homepage: "https://urlhaus.abuse.ch/" },
+  { id: "threatfox", name: "ThreatFox IOCs", provider: "abuse.ch", about: "C2 IPs, domains, URLs and hashes tagged by malware family", format: "threatfox", urls: ["https://threatfox-api.abuse.ch/api/v1/"], confidence: 75, needsKey: true, size: "IOCs from the time window (max 7 days)", homepage: "https://threatfox.abuse.ch/" },
+  { id: "malwarebazaar", name: "MalwareBazaar recent samples", provider: "abuse.ch", about: "Hashes of malware samples submitted in the last hour", format: "malwarebazaar", urls: ["https://mb-api.abuse.ch/api/v1/"], confidence: 85, needsKey: true, size: "newest samples", homepage: "https://bazaar.abuse.ch/" }
+];
+var FEED_BY_ID = Object.fromEntries(FEED_PRESETS.map((f) => [f.id, f]));
+var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.id);
+var FEED_MAX_ROWS = 5e4;
+var IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+var IPV6 = /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
+var DOMAIN = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
+var EMAIL = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
+var HEX = /^[0-9a-f]+$/i;
+function detectType(v) {
+  if (!v)
+    return void 0;
+  if (/^https?:\/\//i.test(v))
+    return "url";
+  const ipPort = v.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/);
+  if (ipPort)
+    return IPV4.test(ipPort[1]) ? "ip-dst|port" : void 0;
+  if (IPV4.test(v))
+    return v.startsWith("0.") ? void 0 : "ip-dst";
+  if (v.includes(":") && IPV6.test(v))
+    return "ip-dst";
+  if (HEX.test(v))
+    return v.length === 32 ? "md5" : v.length === 40 ? "sha1" : v.length === 64 ? "sha256" : void 0;
+  if (EMAIL.test(v))
+    return "email-src";
+  if (DOMAIN.test(v))
+    return "domain";
+  return void 0;
+}
+var iso = (v) => {
+  if (v === null || v === void 0 || v === "")
+    return null;
+  const s = String(v).trim().replace(" UTC", "Z").replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)Z?$/, "$1T$2Z");
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+var slug = (s) => s.toLowerCase().replace(/[^a-z0-9.]+/g, "-").replace(/^-|-$/g, "");
+function toAttributes(preset, rows, ctx) {
+  const max = ctx.maxRows ?? FEED_MAX_ROWS;
+  const seen = /* @__PURE__ */ new Set();
+  const attrs = [];
+  let truncated = 0;
+  const nowIso = new Date(ctx.now).toISOString();
+  for (const r of rows) {
+    const value = r.value.trim();
+    if (!value)
+      continue;
+    const k = `${r.type}|${value}`;
+    if (seen.has(k))
+      continue;
+    seen.add(k);
+    if (attrs.length >= max) {
+      truncated++;
+      continue;
+    }
+    const event = r.event || preset.name;
+    attrs.push({
+      uuid: uuidv5(`feed|${preset.id}|${k}`),
+      type: r.type,
+      category: "Network activity",
+      value,
+      to_ids: true,
+      timestamp: iso(r.last) ?? nowIso,
+      first_seen: iso(r.first),
+      last_seen: iso(r.last) ?? nowIso,
+      confidence: r.confidence ?? preset.confidence,
+      Event: { uuid: uuidv5(`feed-event|${preset.id}|${event}`), info: event, published: true, publish_timestamp: Math.floor(ctx.now / 1e3), Orgc: { name: preset.provider } },
+      Tag: [{ name: "tlp:clear" }, { name: `feed:${preset.id}` }, ...(r.tags ?? []).filter(Boolean).map((name) => ({ name }))]
+    });
+  }
+  return { attrs, truncated };
+}
+function parseLines(text) {
+  const out = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";") || line.startsWith("//"))
+      continue;
+    const v = line.split(/[\s,;#]+/)[0];
+    const type = detectType(v);
+    if (type)
+      out.push({ type, value: type === "domain" || type === "email-src" || /^(md5|sha)/.test(type) ? v.toLowerCase() : v });
+  }
+  return out;
+}
+function parseBotvrij(text, listType) {
+  const out = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#"))
+      continue;
+    const [v, comment = ""] = line.split(/\s+#\s+/, 2);
+    const value = v.trim();
+    const m = comment.match(/^\S+\s+-\s+(.+?)\s*(?:\(\d+\))?$/);
+    const type = listType === "hostname" ? "hostname" : listType;
+    const known = detectType(value);
+    if (!known)
+      continue;
+    out.push({ type, value: type === "url" || type.startsWith("ip") ? value : value.toLowerCase(), event: m?.[1] });
+  }
+  return out;
+}
+function parseC2Intel(text) {
+  const out = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#"))
+      continue;
+    const [v, desc = ""] = line.split(",", 2);
+    const type = detectType(v.trim());
+    if (!type)
+      continue;
+    const fam = desc.match(/Possible\s+(.+?)\s+C2/i)?.[1];
+    out.push({ type, value: type === "domain" ? v.trim().toLowerCase() : v.trim(), tags: fam ? [`malware:${slug(fam)}`] : [], event: fam ? `${fam} C2 servers (C2IntelFeeds)` : void 0 });
+  }
+  return out;
+}
+function parseFeodo(data) {
+  if (!Array.isArray(data))
+    throw new Error("Feodo Tracker did not return a JSON list");
+  return data.filter((r) => r.ip_address && detectType(r.ip_address) === "ip-dst").map((r) => ({
+    type: "ip-dst",
+    value: r.ip_address,
+    first: r.first_seen,
+    last: r.last_online || r.first_seen,
+    tags: [r.malware ? `malware:${slug(r.malware)}` : "", "threat:botnet_cc"],
+    event: r.malware ? `${r.malware} botnet C2 (Feodo Tracker)` : void 0,
+    confidence: r.status === "online" ? 90 : void 0
+  }));
+}
+function abuseStatus(data, what) {
+  const d = data ?? {};
+  const s = d.query_status;
+  if (s && s !== "ok" && s !== "no_results")
+    throw new Error(`${what} answered "${String(s)}". Check the abuse.ch Auth-Key in Connections.`);
+  return d;
+}
+function parseUrlhaus(data) {
+  const d = abuseStatus(data, "URLhaus");
+  return (d.urls ?? []).filter((r) => r.url && /^https?:\/\//i.test(r.url)).map((r) => ({
+    type: "url",
+    value: r.url,
+    first: r.date_added,
+    last: r.date_added,
+    tags: [...(r.tags ?? []).map((t) => `malware:${slug(t)}`), r.threat ? `threat:${r.threat}` : ""],
+    confidence: r.url_status === "online" ? 85 : void 0
+  }));
+}
+var TF_TYPE = { "ip:port": "ip-dst|port", domain: "domain", url: "url", md5_hash: "md5", sha1_hash: "sha1", sha256_hash: "sha256" };
+function parseThreatfox(data) {
+  const d = abuseStatus(data, "ThreatFox");
+  const rows = Array.isArray(d.data) ? d.data : [];
+  const out = [];
+  for (const r of rows) {
+    const type = r.ioc_type ? TF_TYPE[r.ioc_type] : void 0;
+    if (!type || !r.ioc)
+      continue;
+    const value = type === "ip-dst|port" ? r.ioc.replace(":", "|") : type === "url" ? r.ioc : r.ioc.toLowerCase();
+    out.push({
+      type,
+      value,
+      first: r.first_seen,
+      last: r.last_seen || r.first_seen,
+      tags: [r.malware_printable && r.malware_printable !== "Unknown malware" ? `malware:${slug(r.malware_printable)}` : "", r.threat_type ? `threat:${r.threat_type}` : "", ...(r.tags ?? []).map((t) => `threatfox:${slug(t)}`)],
+      event: r.malware_printable ? `${r.malware_printable} (ThreatFox)` : void 0,
+      confidence: typeof r.confidence_level === "number" ? r.confidence_level : void 0
+    });
+  }
+  return out;
+}
+function parseMalwareBazaar(data) {
+  const d = abuseStatus(data, "MalwareBazaar");
+  const rows = Array.isArray(d.data) ? d.data : [];
+  const out = [];
+  for (const r of rows) {
+    const tags = [r.signature ? `malware:${slug(r.signature)}` : "", ...(r.tags ?? []).map((t) => `bazaar:${slug(t)}`)];
+    const event = r.signature ? `${r.signature} samples (MalwareBazaar)` : void 0;
+    for (const [type, v] of [["sha256", r.sha256_hash], ["md5", r.md5_hash], ["sha1", r.sha1_hash]]) {
+      if (v && detectType(v) === type)
+        out.push({ type, value: v.toLowerCase(), first: r.first_seen, last: r.first_seen, tags, event });
+    }
+  }
+  return out;
+}
+function pickManifest(data, cutoffSec, max) {
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    throw new Error("The MISP feed manifest is not a JSON object");
+  return Object.entries(data).map(([uuid, e]) => ({ uuid, info: String(e?.info ?? ""), timestamp: Number(e?.timestamp ?? 0) })).filter((e) => /^[0-9a-f-]{36}$/i.test(e.uuid) && (!cutoffSec || e.timestamp >= cutoffSec)).sort((a, b) => b.timestamp - a.timestamp).slice(0, max);
+}
+function parseMispFeedEvent(data, preset) {
+  const ev = data?.Event ?? data;
+  if (!ev || typeof ev !== "object" || !ev.uuid)
+    throw new Error("The MISP feed event is not a MISP event");
+  const evTags = (ev.Tag ?? []).filter((t) => t?.name);
+  const attrs = [...ev.Attribute ?? [], ...(ev.Object ?? []).flatMap((o) => o.Attribute ?? [])];
+  const evTlp = evTags.some((t) => t.name.toLowerCase().startsWith("tlp:"));
+  return attrs.filter((a) => a.type && a.value).map((a) => ({
+    uuid: a.uuid ?? uuidv5(`feed|${preset.id}|${ev.uuid}|${a.type}|${a.value}`),
+    type: a.type,
+    category: a.category,
+    value: a.value,
+    to_ids: a.to_ids,
+    timestamp: a.timestamp,
+    first_seen: a.first_seen ?? null,
+    last_seen: a.last_seen ?? null,
+    deleted: a.deleted,
+    confidence: preset.confidence,
+    Event: { uuid: ev.uuid, info: ev.info, published: ev.published ?? true, publish_timestamp: Math.max(Number(ev.publish_timestamp ?? 0), Number(ev.timestamp ?? 0)) || void 0, Orgc: { name: ev.Orgc?.name ?? preset.provider } },
+    Tag: [...evTlp ? [] : [{ name: "tlp:clear" }], { name: `feed:${preset.id}` }, ...evTags, ...a.Tag ?? []]
+  }));
+}
+
+// backend/feeds.ts
+var GAP_MS = 650;
+var last = 0;
+async function pace() {
+  const wait = last + GAP_MS - Date.now();
+  if (wait > 0)
+    await new Promise((r) => setTimeout(r, wait));
+  last = Date.now();
+}
+var FeedError = class extends Error {
+};
+function explain3(status, body, preset) {
+  const who = `${preset.name} (${preset.provider})`;
+  if (status === 0)
+    return `Could not reach ${who}. Is its host allowed in App Settings > External API Access?`;
+  if (status === 401 || status === 403)
+    return preset.needsKey ? `${who} refused the request (${status}). Save a valid abuse.ch Auth-Key in Connections (free at https://auth.abuse.ch/).` : `${who} refused the request (${status}).`;
+  if (status === 404)
+    return `${who} returned 404; the feed may have moved.`;
+  if (status === 429)
+    return `${who} rate limit reached (429). The next run will retry.`;
+  return `${who} returned ${status}: ${body.slice(0, 160)}`;
+}
+async function get(url, preset, init = {}) {
+  await pace();
+  let res;
+  try {
+    res = await fetch(url, init);
+  } catch (err) {
+    throw new FeedError(`${explain3(0, "", preset)} (${err instanceof Error ? err.message : String(err)})`);
+  }
+  const text = await res.text();
+  if (!res.ok)
+    throw new FeedError(explain3(res.status, text, preset));
+  return text;
+}
+async function getJson(url, preset, init = {}) {
+  const text = await get(url, preset, { ...init, headers: { accept: "application/json", ...init.headers ?? {} } });
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new FeedError(`${preset.name} returned something that is not JSON.`);
+  }
+}
+async function readOne(p, src, o) {
+  let requests = 0;
+  let partial = false;
+  const rows = (fn) => fn().then((r) => toAttributes(p, r, { now: o.now }));
+  const stat = (attrs, truncated = 0) => ({ attrs, stat: { id: p.id, name: p.name, attributes: attrs.length, requests, truncated: truncated || void 0, partial: partial || void 0 } });
+  switch (p.format) {
+    case "lines": {
+      requests++;
+      const r = await rows(async () => parseLines(await get(p.urls[0], p)));
+      return stat(r.attrs, r.truncated);
+    }
+    case "botvrij": {
+      const all = [];
+      for (const u of p.urls) {
+        requests++;
+        all.push(...parseBotvrij(await get(u, p), u.split(".").pop() ?? ""));
+      }
+      const r = toAttributes(p, all, { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "c2intel": {
+      const all = [];
+      for (const u of p.urls) {
+        requests++;
+        all.push(...parseC2Intel(await get(u, p)));
+      }
+      const r = toAttributes(p, all, { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "feodo": {
+      requests++;
+      const r = toAttributes(p, parseFeodo(await getJson(p.urls[0], p)), { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "urlhaus": {
+      requests++;
+      const r = toAttributes(p, parseUrlhaus(await getJson(p.urls[0], p)), { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "threatfox": {
+      requests++;
+      const days = o.cutoff ? Math.max(1, Math.min(7, Math.ceil((o.now / 1e3 - o.cutoff) / 86400))) : 7;
+      const data = await getJson(p.urls[0], p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "get_iocs", days }) });
+      const r = toAttributes(p, parseThreatfox(data), { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "malwarebazaar": {
+      requests++;
+      const data = await getJson(p.urls[0], p, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "query=get_recent&selector=time" });
+      const r = toAttributes(p, parseMalwareBazaar(data), { now: o.now });
+      return stat(r.attrs, r.truncated);
+    }
+    case "misp-feed": {
+      const base = p.urls[0];
+      requests++;
+      const max = o.maxEvents ?? src.feeds?.maxEvents ?? 40;
+      const events = pickManifest(await getJson(`${base}manifest.json`, p), o.cutoff, max);
+      const attrs = [];
+      for (const e of events) {
+        if (Date.now() + 5e3 > o.deadline) {
+          if (o.partialOk) {
+            partial = true;
+            break;
+          }
+          throw new FeedError(`Time budget reached while reading ${p.name} (${attrs.length} attributes from ${requests - 1} event(s)); lookups were left unchanged. Lower "events per run".`);
+        }
+        requests++;
+        attrs.push(...parseMispFeedEvent(await getJson(`${base}${e.uuid}.json`, p), p));
+      }
+      o.log?.(`${p.name}: ${events.length} event(s) changed in the window, read ${requests - 1}`);
+      return stat(attrs);
+    }
+  }
+}
+async function fetchFeeds(src, o) {
+  const ids = src.feeds?.presets ?? [];
+  if (!ids.length)
+    throw new FeedError("No feeds are selected for this connection. Pick at least one in Connections.");
+  const attrs = [];
+  const stats = [];
+  for (const id of ids) {
+    const p = FEED_BY_ID[id];
+    if (!p) {
+      o.log?.(`Unknown feed "${id}" skipped`);
+      continue;
+    }
+    if (p.needsKey && !src.feeds?.abuseKeySet) {
+      o.log?.(`${p.name} skipped: it needs the free abuse.ch Auth-Key (save it in Connections)`);
+      stats.push({ id: p.id, name: p.name, attributes: 0, requests: 0, partial: true });
+      continue;
+    }
+    if (Date.now() + 3e3 > o.deadline) {
+      if (o.partialOk) {
+        stats.push({ id: p.id, name: p.name, attributes: 0, requests: 0, partial: true });
+        continue;
+      }
+      throw new FeedError(`Time budget reached before ${p.name}; lookups were left unchanged.`);
+    }
+    const r = await readOne(p, src, o);
+    attrs.push(...r.attrs);
+    stats.push(r.stat);
+    o.log?.(`${p.name}: ${r.stat.attributes} indicator(s)${r.stat.truncated ? `, ${r.stat.truncated} over the per-feed cap left out` : ""}`);
+  }
+  return { attrs, stats };
 }
 
 // shared/kvlimits.ts
@@ -1869,6 +2248,12 @@ var K = {
 };
 async function fetchAll(src, profile, ctx, maxPages = MAX_PAGES) {
   const cutoff = profile.filters.publishedWithinDays > 0 ? Math.floor((ctx.now - profile.filters.publishedWithinDays * 864e5) / 1e3) : void 0;
+  if (src.kind === "feeds") {
+    const preview = maxPages < MAX_PAGES;
+    const r = await fetchFeeds(src, { now: ctx.now, cutoff, deadline: ctx.deadline, log: ctx.log, maxEvents: preview ? Math.min(maxPages, src.feeds?.maxEvents ?? 40) : void 0, partialOk: preview });
+    ctx.log(`Fetched ${r.attrs.length} indicator(s) from ${r.stats.filter((s) => s.requests).length} public feed(s) in ${r.stats.reduce((n, s) => n + s.requests, 0)} request(s)`);
+    return r.attrs;
+  }
   if (isStixSource(src)) {
     const r = await fetchStixObjects(src, { addedAfter: cutoff ? new Date(cutoff * 1e3).toISOString() : void 0, maxPages, deadline: ctx.deadline, now: ctx.now, log: ctx.log });
     if (!r.complete && maxPages === MAX_PAGES)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+- **Public threat feeds, no MISP server needed:** a new source that reads well-known open feeds directly. No key: CIRCL OSINT (MISP events with galaxies and ATT&CK), Botvrij.eu, abuse.ch Feodo Tracker, OpenPhish, Emerging Threats compromised IPs, C2IntelFeeds, Binary Defense, CINS Army, IPsum, blocklist.de, Phishing Army. With a free abuse.ch Auth-Key: URLhaus, ThreatFox, MalwareBazaar.
+- Tick any mix in Connections or Guided setup (also under "Also set up these feeds"). They curate into one feed with `osint_*` lookups; each indicator keeps the feed it came from (`feed:<id>` tag, event name).
+- The feed hosts ship in the app's External API Access list with read-only paths; the abuse.ch key is stored encrypted and sent only to the abuse.ch APIs.
+- A feed that cannot be read fails the run, so its indicators are never withdrawn by mistake. Each feed is capped at 50,000 indicators per run.
+- Docs, README, tutorials (new: "Sync public threat feeds without a MISP server"), help and the introduction updated.
+
 ## 1.2.0
 - **Several feeds at once:** in guided setup, "Also set up these feeds" adds more sources in the same pass (Add all demo feeds picks Demo MISP, Demo TAXII feed and Demo STIX bundle). Each source becomes its own feed with its own lookups.
 - **Threat Pulse › All feeds:** unique indicators across feeds, every feed side by side, overlap between feeds, and combined top events, tags and ATT&CK techniques.

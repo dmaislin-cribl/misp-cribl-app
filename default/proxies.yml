@@ -21,3 +21,119 @@
 #     "paths": { "allowlist": ["/taxii2", "/api1"] },
 #     "headers": { "inject": { "Authorization": "kv.misp_key_<sourceId>" },
 #                  "allowlist": ["accept", "content-type", "range"] } }
+
+# ---------------------------------------------------------------------------------------------------
+# Public threat feeds (source kind "Public threat feeds"). Fixed public hosts, read-only paths only.
+# The three abuse.ch API hosts get the free abuse.ch Auth-Key injected from encrypted KV
+# (key "abusech_auth_key", saved in Connections). Without a key those feeds are skipped.
+# ---------------------------------------------------------------------------------------------------
+www.circl.lu:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /doc/misp/feed-osint/
+  headers:
+    allowlist: [accept]
+
+www.botvrij.eu:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /data/ioclist.
+  headers:
+    allowlist: [accept]
+
+feodotracker.abuse.ch:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /downloads/ipblocklist.json
+  headers:
+    allowlist: [accept]
+
+openphish.com:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /feed.txt
+  headers:
+    allowlist: [accept]
+
+rules.emergingthreats.net:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /blockrules/compromised-ips.txt
+  headers:
+    allowlist: [accept]
+
+raw.githubusercontent.com:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /drb-ra/C2IntelFeeds/master/feeds/
+      - /stamparm/ipsum/master/levels/
+  headers:
+    allowlist: [accept]
+
+www.binarydefense.com:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /banlist.txt
+  headers:
+    allowlist: [accept]
+
+cinsscore.com:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /list/ci-badguys.txt
+  headers:
+    allowlist: [accept]
+
+lists.blocklist.de:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /lists/all.txt
+  headers:
+    allowlist: [accept]
+
+phishing.army:
+  timeout: 90000
+  paths:
+    allowlist:
+      - /download/phishing_army_blocklist.txt
+  headers:
+    allowlist: [accept]
+
+urlhaus-api.abuse.ch:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /v1/urls/recent/
+  headers:
+    allowlist: [accept]
+    inject:
+      Auth-Key: kv.abusech_auth_key
+
+threatfox-api.abuse.ch:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /api/v1/
+  headers:
+    allowlist: [accept, content-type]
+    inject:
+      Auth-Key: kv.abusech_auth_key
+
+mb-api.abuse.ch:
+  timeout: 60000
+  paths:
+    allowlist:
+      - /api/v1/
+  headers:
+    allowlist: [accept, content-type]
+    inject:
+      Auth-Key: kv.abusech_auth_key
