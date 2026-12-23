@@ -20,7 +20,9 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var sightings_exports = {};
 __export(sightings_exports, {
   SIGHTINGS_BATCH: () => SIGHTINGS_BATCH,
-  onRequest: () => onRequest
+  onRequest: () => onRequest,
+  recordSightings: () => recordSightings,
+  sightingsRefusal: () => sightingsRefusal
 });
 module.exports = __toCommonJS(sightings_exports);
 
@@ -47,8 +49,12 @@ var K = {
   /** Short lease so two runs of one profile never overlap. */
   lock: (pid) => `lock/${pid}`,
   onboarding: (userKey) => `onboarding/${userKey}`,
+  /** Latest automatic retro-hunt for a feed (see backend/retro.ts). */
+  retro: (pid) => `retro/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
-  sightings: (sourceId) => `sightings/${sourceId}`
+  sightings: (sourceId) => `sightings/${sourceId}`,
+  /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
+  schema: "meta/schema"
 };
 var RESET_FIXED = [K.sources, K.profiles, K.hunts, K.runIndex, K.audit];
 
@@ -138,6 +144,55 @@ function sightingObject(indicatorId, at, producer = "Cribl MISP Intel Bridge", c
     }
   ];
 }
+
+// shared/types.ts
+var BUCKETS = ["ip", "domain", "url", "hash", "email"];
+var TLP_LEVELS = ["clear", "green", "amber", "amber+strict", "red"];
+var IOC_COLUMNS = [
+  "indicator",
+  "ioc_type",
+  "misp_type",
+  "misp_category",
+  "misp_score",
+  "misp_tlp",
+  "misp_tags",
+  "misp_galaxies",
+  "misp_event",
+  "misp_event_uuid",
+  "misp_attr_uuid",
+  "misp_org",
+  "misp_first_seen",
+  "misp_last_seen",
+  "misp_expires",
+  "misp_source"
+];
+var TICK_SLACK = 5 * 6e4;
+
+// shared/schema.ts
+var LOOKUP_SCHEMA_VERSION = 1;
+var SCHEMA_TAG = `misp-intel-schema-v${LOOKUP_SCHEMA_VERSION}`;
+var DESCRIPTIONS = {
+  indicator: { type: "string", description: "The value to match: an IP, domain, URL, hash or email address. Domains, emails, hashes and IPv6 are lower-case. The lookup key." },
+  ioc_type: { type: "enum", values: BUCKETS, description: "Indicator family. Each family also has its own lookup (<prefix>_<type>)." },
+  misp_type: { type: "string", description: 'Original type at the source, e.g. ip-dst, domain, sha256, or "manual" for a hand edit.' },
+  misp_category: { type: "string", description: "Source category, e.g. Network activity, Payload delivery." },
+  misp_score: { type: "number", description: "Confidence from 0 to 100 (decay score, or the app\u2019s score). Use it for severity: 85+ high, 70+ medium." },
+  misp_tlp: { type: "enum", values: TLP_LEVELS, description: "Traffic Light Protocol, lower-case. Keep restricted intel (amber, red) out of widely shared alerts." },
+  misp_tags: { type: "list", description: "Source tags, separated by |." },
+  misp_galaxies: { type: "list", description: "MISP galaxies such as MITRE ATT&CK techniques and threat actors, separated by |." },
+  misp_event: { type: "string", description: "Event or report title (for a hand edit: its note)." },
+  misp_event_uuid: { type: "string", description: "Event UUID at the source." },
+  misp_attr_uuid: { type: "string", description: 'Attribute UUID: always set on a match, so `isnotempty(misp_attr_uuid)` means "matched". Hand edits start with manual-.' },
+  misp_org: { type: "string", description: "Creating organization (for a hand edit: who added it)." },
+  misp_first_seen: { type: "timestamp", description: "First seen, ISO 8601 UTC." },
+  misp_last_seen: { type: "timestamp", description: "Last seen, ISO 8601 UTC." },
+  misp_expires: { type: "timestamp", description: "When the app stops publishing it, ISO 8601 UTC; empty for no expiry." },
+  misp_source: { type: "string", description: "Connection or feed the indicator came from." }
+};
+var LOOKUP_COLUMNS = IOC_COLUMNS.map((name) => ({ name, ...DESCRIPTIONS[name] }));
+
+// shared/deploy.ts
+var PENDING_KEY = K.pending;
 
 // backend/errors.ts
 var UpstreamError = class extends Error {
@@ -235,9 +290,6 @@ async function loadConfig() {
   const [sources, profiles] = await Promise.all([kvGetJson(K.sources, []), kvGetJson(K.profiles, [])]);
   return { sources, profiles };
 }
-
-// shared/types.ts
-var TICK_SLACK = 5 * 6e4;
 
 // backend/neterr.ts
 function netReason(err) {
@@ -421,38 +473,47 @@ async function sendMisp(src, items, label, errors) {
   }
   return sent;
 }
+function sightingsRefusal(src) {
+  if (src.kind === "feeds")
+    return "Public feeds are read-only; sightings cannot be sent back to them.";
+  if (src.kind === "stix-url" || src.kind === "demo-stix")
+    return "A STIX bundle is read-only; sightings cannot be sent back to it.";
+  return void 0;
+}
+async function recordSightings(src, rawItems, label = PRODUCER) {
+  const items = validItems(rawItems);
+  const ledger = await kvGetJson(K.sightings(src.id), []);
+  const already = new Set(ledger);
+  const fresh = items.filter((it) => !already.has(entry(it)));
+  const errors = [];
+  let sent = [];
+  const stix = src.kind === "taxii" || src.kind === "demo-taxii";
+  try {
+    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors);
+  } catch (err) {
+    errors.push(errorMessage(err));
+  }
+  if (sent.length)
+    await kvPutJson(K.sightings(src.id), fitList([...sent.map(entry), ...ledger].slice(0, LEDGER_MAX)));
+  return { sent: sent.length, skipped: items.length - fresh.length, requested: items.length, errors, demo: src.kind === "demo" || src.kind === "demo-taxii", stix };
+}
 async function onRequest(request) {
   const body = await request.json().catch(() => ({}));
   const { sources } = await loadConfig();
   const src = sources.find((s) => s.id === body.sourceId);
   if (!src)
     return json({ error: "Unknown source" }, 400);
-  if (src.kind === "feeds")
-    return json({ error: "Public feeds are read-only; sightings cannot be sent back to them." }, 400);
-  if (src.kind === "stix-url" || src.kind === "demo-stix")
-    return json({ error: "A STIX bundle is read-only; sightings cannot be sent back to it." }, 400);
+  const refusal = sightingsRefusal(src);
+  if (refusal)
+    return json({ error: refusal }, 400);
   const label = typeof body.label === "string" && body.label ? body.label.slice(0, 120) : PRODUCER;
-  const items = validItems(body.items);
-  const ledger = await kvGetJson(K.sightings(src.id), []);
-  const already = new Set(ledger);
-  const fresh = items.filter((it) => !already.has(entry(it)));
-  const errors = [];
-  let sent = [];
-  try {
-    sent = src.kind === "taxii" || src.kind === "demo-taxii" ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors);
-  } catch (err) {
-    errors.push(errorMessage(err));
-  }
-  const demo = src.kind === "demo" || src.kind === "demo-taxii";
-  if (sent.length)
-    await kvPutJson(K.sightings(src.id), fitList([...sent.map(entry), ...ledger].slice(0, LEDGER_MAX)));
-  const skipped = items.length - fresh.length;
-  const stix = src.kind === "taxii" || src.kind === "demo-taxii";
-  return json({ sent: sent.length, skipped, requested: items.length, errors, demo, stix });
+  return json(await recordSightings(src, body.items, label));
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   SIGHTINGS_BATCH,
-  onRequest
+  onRequest,
+  recordSightings,
+  sightingsRefusal
 });
 //# sourceMappingURL=sightings.js.map

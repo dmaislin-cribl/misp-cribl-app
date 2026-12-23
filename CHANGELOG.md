@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.0
+- **Pipeline Kit install**: install the generated pipeline and its hit route in a Stream group or Edge fleet in one click, after a confirmation that names both. The hit route goes at the top; other routes are never edited or moved. The install then shows in Review and deploy like the lookups. **Check coverage** lists which pipelines and routes already use the feed's lookups. Choose **Hit route** (drop non-hits, send hits to a destination) or **Pre-processing** mode.
+- **Per-group limits**: for each Stream group or Edge fleet, choose which indicator types it gets and a row cap that keeps the highest-scored indicators, with a memory estimate and a warning for large Edge lookups.
+- **Automatic retro-hunt** (opt-in): after each sync that adds indicators, one Search job looks back up to 365 days for just the new ones. Threat Pulse shows the matches, and they can be sent as sightings automatically.
+- **Search dashboard**: one click on Hunts creates a Cribl Search dashboard for the feed. Factory reset and feed removal delete it.
+- **Detect page**: a readiness check, ready-made Detect rules per OCSF class tuned to your score and TLP, and a versioned lookup schema (`docs/LOOKUP_SCHEMA.md`).
+- **Where it is live**: the Indicators drawer shows, for each Search, Stream and Edge target, whether the indicator is live, waiting for deploy, live only within a row cap, or not sent (and why), plus whether the last retro-hunt saw it in your data.
+- **Health alerts** on Threat Pulse: a feed that stopped syncing, a sharp drop in live indicators, or a Search lookup that failed or is still indexing.
+- **Corroborated by several feeds** on Threat Pulse › All feeds, ranked by a combined score.
+- Upgrades now migrate saved feed settings automatically (an upgrade hook), without overwriting your values.
+- Two new tutorials (retro-hunt, dashboard); documentation now comes from one source, `docs/GUIDE.md`.
+- Internal: shared modules for the browser and backend, smaller page files, and a browser test sweep in CI.
+
 ## 1.8.0
 - New **Lookups** page: add an IP, domain, URL, hash or email address to a feed's lookups for a quick test (with an expiry of 1 hour, 24 hours, 7 days or never), or remove one. Hand edits are applied after curation on every sync and every full refresh, so they are never lost when MISP or a feed sends new data. **Check in Search** confirms the value answers from the lookup. The Indicators drawer has **Remove from lookups**.
 - **Absolute exclusion list**: values no feed ever publishes, whatever MISP, TAXII or a feed sends, and even when added by hand. Accepts IPs, CIDR ranges, domains, `*.domain` (with subdomains) and exact values. For example, add 8.8.8.8 and it never lands in a threat lookup.

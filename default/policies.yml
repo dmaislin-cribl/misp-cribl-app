@@ -18,6 +18,19 @@ policies:
   - object: '/m/*/system/lookups/*'
     actions: ['GET', 'PATCH', 'DELETE']
 
+  # Stream Worker Groups and Edge Fleets. GET: the Pipeline Kit's coverage check lists which pipelines
+  # use the app's lookups. POST/PATCH: Pipeline Kit › Install creates (or, when confirmed, replaces) its
+  # own pipeline and adds its non-final hit route at the top of the routes table, after a confirmation
+  # naming both. Existing routes are never reordered or edited. Nothing is committed until reviewed.
+  - object: '/m/*/pipelines'
+    actions: ['GET', 'POST']
+  - object: '/m/*/pipelines/*'
+    actions: ['GET', 'PATCH']
+  - object: '/m/*/routes'
+    actions: ['GET']
+  - object: '/m/*/routes/*'
+    actions: ['GET', 'PATCH']
+
   # Stream/Edge only, from the app's review dialog: read the group's uncommitted files and diffs (to
   # show what will be committed and what is left out), commit only the app's own lookup files, and
   # deploy that commit. The group's commit log comes from GET /master/groups/* (git.log).
@@ -45,6 +58,11 @@ policies:
   - object: '/m/default_search/search/saved'
     actions: ['GET', 'POST']
   - object: '/m/default_search/search/saved/*'
+    actions: ['GET', 'PATCH', 'DELETE']
+  # The feed's Search dashboard (misp_intel_<prefix>): created, or replaced after a confirmation, from Hunts; removed by Factory reset.
+  - object: '/m/default_search/search/dashboards'
+    actions: ['GET', 'POST']
+  - object: '/m/default_search/search/dashboards/*'
     actions: ['GET', 'PATCH', 'DELETE']
   - object: '/m/default_search/notifications'
     actions: ['GET', 'POST']

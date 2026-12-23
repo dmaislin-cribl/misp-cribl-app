@@ -24,3 +24,9 @@ endpoints:
     description: "Record sightings in MISP, or STIX sightings in a writable TAXII
       collection, for confirmed hits."
     timeout: 120
+
+# Lifecycle hook: migrate stored feeds to the current KV schema after an upgrade (idempotent).
+hooks:
+  upgrade:
+    script: backend/upgrade.js
+    timeout: 60

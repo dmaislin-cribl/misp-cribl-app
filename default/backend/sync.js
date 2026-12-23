@@ -48,6 +48,10 @@ function isStixSource(s) {
   return s.kind === "taxii" || s.kind === "stix-url" || s.kind === "demo-taxii" || s.kind === "demo-stix";
 }
 var PREFIX_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
+function sanitizePrefix(input) {
+  const s = input.toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 40);
+  return /^[a-z]/.test(s) ? s : `p_${s}`.slice(0, 40);
+}
 function isValidPrefix(prefix) {
   return PREFIX_PATTERN.test(prefix);
 }
@@ -108,11 +112,38 @@ var K = {
   /** Short lease so two runs of one profile never overlap. */
   lock: (pid) => `lock/${pid}`,
   onboarding: (userKey) => `onboarding/${userKey}`,
+  /** Latest automatic retro-hunt for a feed (see backend/retro.ts). */
+  retro: (pid) => `retro/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
-  sightings: (sourceId) => `sightings/${sourceId}`
+  sightings: (sourceId) => `sightings/${sourceId}`,
+  /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
+  schema: "meta/schema"
 };
 var RESET_FIXED = [K.sources, K.profiles, K.hunts, K.runIndex, K.audit];
 var RUN_INDEX_MAX = 60;
+
+// shared/schema.ts
+var LOOKUP_SCHEMA_VERSION = 1;
+var SCHEMA_TAG = `misp-intel-schema-v${LOOKUP_SCHEMA_VERSION}`;
+var DESCRIPTIONS = {
+  indicator: { type: "string", description: "The value to match: an IP, domain, URL, hash or email address. Domains, emails, hashes and IPv6 are lower-case. The lookup key." },
+  ioc_type: { type: "enum", values: BUCKETS, description: "Indicator family. Each family also has its own lookup (<prefix>_<type>)." },
+  misp_type: { type: "string", description: 'Original type at the source, e.g. ip-dst, domain, sha256, or "manual" for a hand edit.' },
+  misp_category: { type: "string", description: "Source category, e.g. Network activity, Payload delivery." },
+  misp_score: { type: "number", description: "Confidence from 0 to 100 (decay score, or the app\u2019s score). Use it for severity: 85+ high, 70+ medium." },
+  misp_tlp: { type: "enum", values: TLP_LEVELS, description: "Traffic Light Protocol, lower-case. Keep restricted intel (amber, red) out of widely shared alerts." },
+  misp_tags: { type: "list", description: "Source tags, separated by |." },
+  misp_galaxies: { type: "list", description: "MISP galaxies such as MITRE ATT&CK techniques and threat actors, separated by |." },
+  misp_event: { type: "string", description: "Event or report title (for a hand edit: its note)." },
+  misp_event_uuid: { type: "string", description: "Event UUID at the source." },
+  misp_attr_uuid: { type: "string", description: 'Attribute UUID: always set on a match, so `isnotempty(misp_attr_uuid)` means "matched". Hand edits start with manual-.' },
+  misp_org: { type: "string", description: "Creating organization (for a hand edit: who added it)." },
+  misp_first_seen: { type: "timestamp", description: "First seen, ISO 8601 UTC." },
+  misp_last_seen: { type: "timestamp", description: "Last seen, ISO 8601 UTC." },
+  misp_expires: { type: "timestamp", description: "When the app stops publishing it, ISO 8601 UTC; empty for no expiry." },
+  misp_source: { type: "string", description: "Connection or feed the indicator came from." }
+};
+var LOOKUP_COLUMNS = IOC_COLUMNS.map((name) => ({ name, ...DESCRIPTIONS[name] }));
 
 // shared/kvlimits.ts
 var KV_MAX_VALUE = 100 * 1024;
@@ -132,6 +163,184 @@ function clip(s, max) {
   if (s == null)
     return s;
   return s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
+}
+
+// shared/targets.ts
+function limitRows(iocs, max) {
+  if (!max || max <= 0 || iocs.length <= max)
+    return iocs;
+  const ranked = iocs.map((ioc, i) => ({ ioc, i })).sort((a, b) => b.ioc.misp_score - a.ioc.misp_score || b.ioc.misp_last_seen.localeCompare(a.ioc.misp_last_seen) || a.i - b.i);
+  const keep = new Set(ranked.slice(0, max).map((x) => x.i));
+  return iocs.filter((_, i) => keep.has(i));
+}
+function allLookupFile(prefix) {
+  return `${prefix}_all.csv`;
+}
+function lookupTargets(p) {
+  const perBucket = p.filters.buckets.map((bucket) => ({ bucket, file: lookupFile(p.prefix, bucket) }));
+  const per = perBucket.map((x) => x.file);
+  const auto = new Set(p.targets.autoDeploy ?? []);
+  const out = [];
+  if (p.targets.search) {
+    const allFile = allLookupFile(p.prefix);
+    out.push({ kind: "search", group: SEARCH_GROUP, maxTlp: p.filters.maxTlp, perBucket, allFile, files: [...per, allFile], storage: p.targets.searchStorage ?? "memory", autoDeploy: false });
+  }
+  const node = (kind, group, maxTlp) => {
+    const lim = p.targets.groupLimits?.[group];
+    const allowed = lim?.buckets ? new Set(lim.buckets) : void 0;
+    const mine = allowed ? perBucket.filter((x) => allowed.has(x.bucket)) : perBucket;
+    return { kind, group, maxTlp, perBucket: mine, files: mine.map((x) => x.file), storage: "memory", autoDeploy: auto.has(group), ...lim?.maxRows ? { maxRows: lim.maxRows } : {} };
+  };
+  for (const group of p.targets.stream)
+    out.push(node("stream", group, p.targets.streamMaxTlp));
+  for (const group of p.targets.edge)
+    out.push(node("edge", group, p.targets.edgeMaxTlp));
+  return out;
+}
+
+// shared/deploy.ts
+var PENDING_KEY = K.pending;
+var COMMIT_PREFIX = "MISP Intel Bridge";
+var EMPTY_PENDING = { groups: {} };
+function lookupPaths(group, file) {
+  const base = `groups/${group}/data/lookups/`;
+  const meta = `${file.replace(/\.csv$/i, "")}.yml`;
+  return [`${base}${file}`, `${base}${meta}`];
+}
+function configLabel(path) {
+  if (path.endsWith("/pipelines/route.yml"))
+    return "Routes";
+  const m = /\/pipelines\/([^/]+)\/conf\.yml$/.exec(path);
+  return m ? `Pipeline ${m[1]}` : path;
+}
+function mergePending(prev, group, kind, files, reason, now, config = []) {
+  const groups = { ...prev?.groups ?? {} };
+  const cur = groups[group];
+  const paths = [.../* @__PURE__ */ new Set([...cur?.config ?? [], ...config])].sort();
+  groups[group] = {
+    kind,
+    files: [.../* @__PURE__ */ new Set([...cur?.files ?? [], ...files])].sort(),
+    ...paths.length ? { config: paths } : {},
+    reasons: [reason, ...(cur?.reasons ?? []).filter((r) => r !== reason)].slice(0, 10),
+    updatedAt: now
+  };
+  return { groups };
+}
+function dropPending(prev, group) {
+  const groups = { ...prev?.groups ?? {} };
+  delete groups[group];
+  return { groups };
+}
+function needsCommit(s) {
+  return s.appChanges.length > 0;
+}
+function ourUndeployed(s) {
+  return s.undeployed.find((c) => c.ours);
+}
+function othersIncluded(s) {
+  if (needsCommit(s))
+    return s.undeployed.filter((c) => !c.ours);
+  const target = ourUndeployed(s);
+  if (!target)
+    return [];
+  const at = s.undeployed.indexOf(target);
+  return s.undeployed.slice(at + 1).filter((c) => !c.ours);
+}
+function stateOf(f) {
+  const code = `${f.index ?? ""}${f.working_dir ?? ""}`;
+  if (code.includes("?") || code.includes("A"))
+    return "added";
+  if (code.includes("D"))
+    return "deleted";
+  if (code.includes("R"))
+    return "renamed";
+  if (code.includes("M"))
+    return "modified";
+  return "changed";
+}
+function analyzeGroup(group, kind, files, status, info, record) {
+  const out = { group, kind, workerCount: info?.workerCount, appChanges: [], otherChanges: [], undeployed: [], record, deployedVersion: info?.configVersion };
+  const owner = /* @__PURE__ */ new Map();
+  for (const f of files)
+    for (const p of lookupPaths(group, f))
+      owner.set(p, f);
+  for (const p of record?.config ?? [])
+    owner.set(p, configLabel(p));
+  for (const f of status) {
+    const lookup = owner.get(f.path);
+    const change = { path: f.path, lookup: lookup ?? "", state: stateOf(f) };
+    if (lookup)
+      out.appChanges.push(change);
+    else
+      out.otherChanges.push(change);
+  }
+  const deployed = (info?.configVersion ?? "").split("-")[0];
+  for (const c of info?.git?.log ?? []) {
+    if (deployed && c.hash.startsWith(deployed))
+      break;
+    out.undeployed.push({ hash: c.hash, date: c.date ?? "", message: c.message ?? "", author: c.author_name ?? "", ours: (c.message ?? "").startsWith(COMMIT_PREFIX) });
+  }
+  out.undeployed = out.undeployed.slice(0, 50);
+  return out;
+}
+
+// shared/cribl.ts
+function errorStatus(err) {
+  const s = err?.status;
+  return typeof s === "number" ? s : void 0;
+}
+var enc = encodeURIComponent;
+function lookupsPath(group) {
+  return `/m/${enc(group)}/system/lookups`;
+}
+function lookupPath(group, file) {
+  return `${lookupsPath(group)}/${enc(file)}`;
+}
+async function listLookups(t, group) {
+  return (await t.get(lookupsPath(group)))?.items ?? [];
+}
+async function getLookup(t, group, file) {
+  try {
+    return ((await t.get(lookupPath(group, file)))?.items ?? []).find((i) => i.id === file);
+  } catch (err) {
+    if (errorStatus(err) === 404)
+      return void 0;
+    throw err;
+  }
+}
+async function deleteLookup(t, group, file) {
+  try {
+    await t.send("DELETE", lookupPath(group, file), void 0, { idempotent: true });
+  } catch (err) {
+    if (errorStatus(err) !== 404)
+      throw err;
+  }
+}
+async function readGroupState(t, group, files, record) {
+  const g = enc(group.id);
+  const [status, info] = await Promise.all([
+    t.get(`/version/status?group=${g}`),
+    t.get(`/master/groups/${g}?fields=configVersion,workerCount,git.log`)
+  ]);
+  const gi = info?.items?.[0];
+  return analyzeGroup(group.id, group.kind, files, status?.items?.[0]?.files ?? [], { ...gi, workerCount: gi?.workerCount ?? group.workerCount }, record);
+}
+function commitMessage(message) {
+  return message.startsWith(COMMIT_PREFIX) ? message : `${COMMIT_PREFIX}: ${message}`;
+}
+async function commitAndDeploy(t, s, message, deploy) {
+  let version;
+  if (needsCommit(s)) {
+    const res = await t.send("POST", "/version/commit", { message: commitMessage(message), group: s.group, files: s.appChanges.map((c) => c.path) });
+    version = res?.items?.[0]?.commit;
+    if (!version)
+      throw new Error("The commit did not return a version. Nothing was deployed.");
+  } else {
+    version = ourUndeployed(s)?.hash;
+  }
+  if (deploy && version)
+    await t.send("PATCH", `/master/groups/${enc(s.group)}/deploy`, { version });
+  return version;
 }
 
 // backend/errors.ts
@@ -209,10 +418,16 @@ async function getJson(path) {
   return await res.json();
 }
 async function sendJson(method, path, body, opts = {}) {
-  const res = await call(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), idempotent: opts.idempotent });
+  const init = body === void 0 ? { method, idempotent: opts.idempotent } : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), idempotent: opts.idempotent };
+  const res = await call(path, init);
   const text = await res.text();
   return text ? JSON.parse(text) : void 0;
 }
+var cribl = {
+  get: getJson,
+  getText: async (path) => (await call(path, { headers: { accept: "application/x-ndjson, application/json" } })).text(),
+  send: (method, path, body, opts) => sendJson(method, path, body, opts)
+};
 function kvPath(key2) {
   return `/kvstore/${key2.split("/").map(encodeURIComponent).join("/")}`;
 }
@@ -278,28 +493,23 @@ async function kvBulkPutJson(entries) {
     }
   }
 }
-async function listLookups(group) {
-  const r = await getJson(`/m/${encodeURIComponent(group)}/system/lookups`);
-  return new Map((r?.items ?? []).map((i) => [i.id, i]));
+async function listLookups2(group) {
+  return new Map((await listLookups(cribl, group)).map((i) => [i.id, i]));
 }
-async function getLookup(group, file) {
-  const one = `/m/${encodeURIComponent(group)}/system/lookups/${encodeURIComponent(file)}`;
-  return getJson(one).then(
-    (r) => (r?.items ?? []).find((i) => i.id === file),
-    (err) => err instanceof HttpError && err.status === 404 ? void 0 : Promise.reject(err)
-  );
+function getLookup2(group, file) {
+  return getLookup(cribl, group, file);
 }
 var DISK_INDICES = [{ fields: ["indicator"], caseSensitive: true }];
 async function upsertLookup(group, file, csv, description, existing, storage = "memory") {
-  const base = `/m/${encodeURIComponent(group)}/system/lookups`;
+  const base = lookupsPath(group);
   const up = await call(`${base}?filename=${encodeURIComponent(file)}`, { method: "PUT", headers: { "content-type": "text/csv" }, body: csv });
   const { filename } = await up.json();
-  const conf = { id: file, fileInfo: { filename }, description, tags: `misp,threat-intel,${LOOKUP_TAG}`, mode: storage, ...storage === "disk" ? { indices: DISK_INDICES } : {} };
-  const one = `${base}/${encodeURIComponent(file)}`;
-  let prev = existing ? existing.get(file) : await getLookup(group, file);
+  const conf = { id: file, fileInfo: { filename }, description, tags: `misp,threat-intel,${LOOKUP_TAG},${SCHEMA_TAG}`, mode: storage, ...storage === "disk" ? { indices: DISK_INDICES } : {} };
+  const one = lookupPath(group, file);
+  let prev = existing ? existing.get(file) : await getLookup2(group, file);
   let recreated = false;
   if (prev && prev.mode === "disk" && storage === "memory") {
-    await call(one, { method: "DELETE" });
+    await deleteLookup(cribl, group, file);
     prev = void 0;
     recreated = true;
   }
@@ -753,6 +963,9 @@ function hash32(s) {
     h = Math.imul(h ^ s.charCodeAt(i), 16777619);
   return (h >>> 0).toString(16).padStart(8, "0");
 }
+function isManualUuid(uuid) {
+  return uuid.startsWith(MANUAL_UUID_PREFIX);
+}
 function manualIoc(a) {
   const at = new Date(a.at).toISOString();
   return {
@@ -955,85 +1168,6 @@ function withExclusions(cur, list) {
   for (const i of kept)
     byBucket[i.ioc_type]++;
   return { ...cur, iocs: kept, byBucket, suppressed, bySuppress: { ...cur.bySuppress, excluded: (cur.bySuppress.excluded ?? 0) + excluded }, excluded };
-}
-
-// shared/deploy.ts
-var PENDING_KEY = K.pending;
-var COMMIT_PREFIX = "MISP Intel Bridge";
-var EMPTY_PENDING = { groups: {} };
-function lookupPaths(group, file) {
-  const base = `groups/${group}/data/lookups/`;
-  const meta = `${file.replace(/\.csv$/i, "")}.yml`;
-  return [`${base}${file}`, `${base}${meta}`];
-}
-function mergePending(prev, group, kind, files, reason, now) {
-  const groups = { ...prev?.groups ?? {} };
-  const cur = groups[group];
-  groups[group] = {
-    kind,
-    files: [.../* @__PURE__ */ new Set([...cur?.files ?? [], ...files])].sort(),
-    reasons: [reason, ...(cur?.reasons ?? []).filter((r) => r !== reason)].slice(0, 10),
-    updatedAt: now
-  };
-  return { groups };
-}
-function dropPending(prev, group) {
-  const groups = { ...prev?.groups ?? {} };
-  delete groups[group];
-  return { groups };
-}
-function needsCommit(s) {
-  return s.appChanges.length > 0;
-}
-function ourUndeployed(s) {
-  return s.undeployed.find((c) => c.ours);
-}
-function othersIncluded(s) {
-  if (needsCommit(s))
-    return s.undeployed.filter((c) => !c.ours);
-  const target = ourUndeployed(s);
-  if (!target)
-    return [];
-  const at = s.undeployed.indexOf(target);
-  return s.undeployed.slice(at + 1).filter((c) => !c.ours);
-}
-function stateOf(f) {
-  const code = `${f.index ?? ""}${f.working_dir ?? ""}`;
-  if (code.includes("?") || code.includes("A"))
-    return "added";
-  if (code.includes("D"))
-    return "deleted";
-  if (code.includes("R"))
-    return "renamed";
-  if (code.includes("M"))
-    return "modified";
-  return "changed";
-}
-function analyzeGroup(group, kind, files, status, info, record) {
-  const out = { group, kind, workerCount: info?.workerCount, appChanges: [], otherChanges: [], undeployed: [], record, deployedVersion: info?.configVersion };
-  const owner = /* @__PURE__ */ new Map();
-  for (const f of files)
-    for (const p of lookupPaths(group, f))
-      owner.set(p, f);
-  for (const f of status) {
-    const lookup = owner.get(f.path);
-    const change = { path: f.path, lookup: lookup ?? "", state: stateOf(f) };
-    if (lookup)
-      out.appChanges.push(change);
-    else
-      out.otherChanges.push(change);
-  }
-  const deployed = (info?.configVersion ?? "").split("-")[0];
-  for (const c of info?.git?.log ?? []) {
-    if (deployed && c.hash.startsWith(deployed))
-      break;
-    out.undeployed.push({ hash: c.hash, date: c.date ?? "", message: c.message ?? "", author: c.author_name ?? "", ours: (c.message ?? "").startsWith(COMMIT_PREFIX) });
-  }
-  out.undeployed = out.undeployed.slice(0, 50);
-  return out;
-}
-function isAutoDeploy(p, group) {
-  return (p.targets.autoDeploy ?? []).includes(group) && (p.targets.stream.includes(group) || p.targets.edge.includes(group));
 }
 
 // shared/stix.ts
@@ -1761,6 +1895,26 @@ function iocsToStixObjects(iocs, opts) {
   }
   return [identity, ...[...usedTlp].map(tlpMarking), ...indicators];
 }
+function sightingObject(indicatorId, at, producer = "Cribl MISP Intel Bridge", count = 1) {
+  const identityId = `identity--${uuidv5(`identity|${producer}`)}`;
+  const t = new Date(at).toISOString();
+  return [
+    { type: "identity", spec_version: "2.1", id: identityId, created: "2024-01-01T00:00:00.000Z", modified: "2024-01-01T00:00:00.000Z", name: producer, identity_class: "system" },
+    {
+      type: "sighting",
+      spec_version: "2.1",
+      id: `sighting--${uuidv5(`sighting|${indicatorId}|${at}`)}`,
+      created: t,
+      modified: t,
+      created_by_ref: identityId,
+      sighting_of_ref: indicatorId,
+      first_seen: t,
+      last_seen: t,
+      count,
+      where_sighted_refs: [identityId]
+    }
+  ];
+}
 
 // shared/demo.ts
 var OBSERVED_SCANNERS = [
@@ -1963,15 +2117,15 @@ function specs() {
 }
 var cache = null;
 function demoCorpus(now) {
-  const day = Math.floor(now / 864e5);
-  if (cache && cache.day === day)
+  const day2 = Math.floor(now / 864e5);
+  if (cache && cache.day === day2)
     return cache;
   const DAY = 864e5;
   const attrs = [];
   const events = [];
   const all = specs();
   all.push({
-    info: `Daily brute-force sources ${new Date(day * DAY).toISOString().slice(0, 10)}`,
+    info: `Daily brute-force sources ${new Date(day2 * DAY).toISOString().slice(0, 10)}`,
     org: "Shadowserver",
     tags: ["tlp:green", "feed:daily-bruteforce", T.bruteforce],
     published: true,
@@ -1982,7 +2136,7 @@ function demoCorpus(now) {
   });
   all.forEach((s, ei) => {
     const isDaily = ei === all.length - 1;
-    const rnd = mulberry32(isDaily ? 1e3 + day : 7919 * (ei + 1));
+    const rnd = mulberry32(isDaily ? 1e3 + day2 : 7919 * (ei + 1));
     const evUuid = uuidFrom(rnd);
     const publishTs = Math.floor((now - s.ageDays * DAY) / 1e3);
     const lastSeen = now - s.lastSeenDays * DAY;
@@ -2011,7 +2165,7 @@ function demoCorpus(now) {
       push(x.type, x.category, x.value, x.to_ids ?? true, x.tags);
     events.push({ uuid: evUuid, info: s.info, org: s.org, tags: s.tags, published: s.published, publishTimestamp: publishTs * 1e3, attributeCount: attrs.length - before });
   });
-  cache = { day, attrs, events };
+  cache = { day: day2, attrs, events };
   return cache;
 }
 function asList(v) {
@@ -2126,6 +2280,11 @@ async function searchAttributes(src, body, now) {
     return r;
   return r?.Attribute ?? [];
 }
+async function addSighting(src, attrUuid, source, timestampSec, type = 0) {
+  if (src.kind === "demo")
+    return;
+  await mispFetch(src, `/sightings/add/${encodeURIComponent(attrUuid)}`, { method: "POST", body: JSON.stringify({ type, source, timestamp: timestampSec }) });
+}
 
 // shared/demoTaxii.ts
 var TLP2 = {
@@ -2186,8 +2345,8 @@ function sco(type, value) {
 }
 var cache2 = null;
 function demoStixObjects(now) {
-  const day = Math.floor(now / 864e5);
-  if (cache2 && cache2.day === day)
+  const day2 = Math.floor(now / 864e5);
+  if (cache2 && cache2.day === day2)
     return cache2.objects;
   const { attrs } = demoCorpus(now);
   const objects = [];
@@ -2375,7 +2534,7 @@ function demoStixObjects(now) {
     }
   }
   objects.sort((a, b) => Number(a._added) - Number(b._added));
-  cache2 = { day, objects };
+  cache2 = { day: day2, objects };
   return objects;
 }
 function demoTaxiiPage(now, opts) {
@@ -2906,34 +3065,18 @@ async function fetchFeeds(src, o) {
 
 // backend/deploy.ts
 async function autoCommitDeploy(group, kind, files, message) {
-  const enc = encodeURIComponent(group);
-  const [status, info] = await Promise.all([
-    getJson(`/version/status?group=${enc}`),
-    getJson(`/master/groups/${enc}?fields=configVersion,workerCount,git.log`)
-  ]);
-  const s = analyzeGroup(group, kind, files, status?.items?.[0]?.files ?? [], info?.items?.[0]);
+  const s = await readGroupState(cribl, { id: group, kind }, files);
   const others = othersIncluded(s);
   if (others.length) {
     return { skipped: `${others.length} commit(s) by others in ${group} are not deployed yet and would go live too (newest: "${others[0].message}" by ${others[0].author || "unknown"}). Review and deploy it in the app.` };
   }
-  let version;
-  if (needsCommit(s)) {
-    const res = await sendJson("POST", "/version/commit", { message, group, files: s.appChanges.map((c) => c.path) });
-    version = res?.items?.[0]?.commit;
-    if (!version)
-      return { skipped: "The commit returned no version, so nothing was deployed." };
-  } else {
-    version = ourUndeployed(s)?.hash;
-  }
-  if (!version)
-    return {};
-  await sendJson("PATCH", `/master/groups/${enc}/deploy`, { version });
-  return { deployed: version };
+  const deployed = await commitAndDeploy(cribl, s, message, true);
+  return deployed ? { deployed } : {};
 }
 
 // backend/publish.ts
 async function existingIn(group) {
-  return listLookups(group).catch(() => void 0);
+  return listLookups2(group).catch(() => void 0);
 }
 async function publishLookup(kind, group, file, rows, desc, existing, storage = "memory") {
   try {
@@ -2952,7 +3095,7 @@ async function settleDiskLookups(results, ctx) {
     await sleep(1500);
     const next = [];
     for (const r of waiting) {
-      const item = await getLookup(SEARCH_GROUP, r.file).catch(() => void 0);
+      const item = await getLookup2(SEARCH_GROUP, r.file).catch(() => void 0);
       if (item?.pendingTask?.error)
         Object.assign(r, { ok: false, message: `Search could not index this disk lookup: ${item.pendingTask.error}` });
       else if (item?.pendingTask)
@@ -2987,26 +3130,26 @@ async function shareToTaxii(profile, iocs, ctx) {
     return publishFail("taxii", label, "STIX 2.1 indicators", rows.length, errorMessage(err));
   }
 }
-async function publishSearch(profile, iocs, desc, ctx) {
+async function publishSearch(t, iocs, desc, ctx) {
   const byB = groupByBucket(iocs);
-  const out = [];
-  const existing = await existingIn(SEARCH_GROUP);
-  const storage = profile.targets.searchStorage ?? "memory";
+  const existing = await existingIn(t.group);
   const res = [];
-  for (const b of profile.filters.buckets)
-    res.push(await publishLookup("search", SEARCH_GROUP, lookupFile(profile.prefix, b), byB[b], desc, existing, storage));
-  res.push(await publishLookup("search", SEARCH_GROUP, `${profile.prefix}_all.csv`, iocs, desc, existing, storage));
-  if (storage === "disk")
+  for (const { bucket, file } of t.perBucket)
+    res.push(await publishLookup("search", t.group, file, byB[bucket], desc, existing, t.storage));
+  if (t.allFile)
+    res.push(await publishLookup("search", t.group, t.allFile, iocs, desc, existing, t.storage));
+  if (t.storage === "disk")
     await settleDiskLookups(res, ctx);
-  out.push(...res);
-  ctx.log(`Search: ${out.filter((r) => r.ok).length}/${out.length} ${storage} lookup(s) published`);
-  return out;
+  ctx.log(`Search: ${res.filter((r) => r.ok).length}/${res.length} ${t.storage} lookup(s) published`);
+  return res;
 }
-async function maybeAutoDeploy(profile, kind, group, files, deploys, ctx) {
+async function maybeAutoDeploy(profile, t, files, deploys, ctx) {
+  const { group } = t;
+  const kind = t.kind === "edge" ? "edge" : "stream";
   const where = `${kind === "edge" ? "Edge fleet" : "Stream group"} ${group}`;
   if (!files.length)
     return;
-  if (!isAutoDeploy(profile, group)) {
+  if (!t.autoDeploy) {
     ctx.log(`${where}: ${files.length} lookup(s) saved; not live until someone reviews and deploys them in the app (Distribution)`);
     return;
   }
@@ -3032,19 +3175,22 @@ async function publishTargets(profile, iocs, ctx, deploys) {
   if (shared)
     out.push(shared);
   const desc = `${APP_NAME} \xB7 ${profile.name} \xB7 ${new Date(ctx.now).toISOString()}`;
-  if (profile.targets.search)
-    out.push(...await publishSearch(profile, iocs, desc, ctx));
-  const groups = [
-    ...profile.targets.stream.map((group) => ({ kind: "stream", group, max: profile.targets.streamMaxTlp })),
-    ...profile.targets.edge.map((group) => ({ kind: "edge", group, max: profile.targets.edgeMaxTlp }))
-  ];
-  for (const t of groups) {
-    const scoped = groupByBucket(filterTlp(iocs, t.max));
+  for (const t of lookupTargets(profile)) {
+    if (t.kind === "search") {
+      out.push(...await publishSearch(t, iocs, desc, ctx));
+      continue;
+    }
+    const scoped = groupByBucket(limitRows(filterTlp(iocs, t.maxTlp).filter((i) => t.perBucket.some((x) => x.bucket === i.ioc_type)), t.maxRows));
     const results = [];
     const existing = await existingIn(t.group);
-    for (const b of profile.filters.buckets)
-      results.push(await publishLookup(t.kind, t.group, lookupFile(profile.prefix, b), scoped[b], desc, existing));
-    await maybeAutoDeploy(profile, t.kind, t.group, results.filter((r) => r.ok).map((r) => r.file), deploys, ctx);
+    for (const { bucket, file } of t.perBucket)
+      results.push(await publishLookup(t.kind, t.group, file, scoped[bucket], desc, existing));
+    for (const bucket of profile.filters.buckets) {
+      const file = lookupFile(profile.prefix, bucket);
+      if (!t.perBucket.some((x) => x.bucket === bucket) && existing?.has(file) && (existing.get(file)?.size ?? 0) > toCsv([]).length + 2)
+        results.push(await publishLookup(t.kind, t.group, file, [], `${desc} \xB7 type not published to this group`, existing));
+    }
+    await maybeAutoDeploy(profile, t, results.filter((r) => r.ok).map((r) => r.file), deploys, ctx);
     out.push(...results);
   }
   return out;
@@ -3066,7 +3212,10 @@ function fnv(s) {
   return h;
 }
 function indicatorHashes(iocs) {
-  return iocs.map((i) => fnv(`${i.ioc_type}|${i.indicator}`)).sort((a, b) => a - b);
+  return iocs.map(indicatorHash).sort((a, b) => a - b);
+}
+function indicatorHash(i) {
+  return fnv(`${i.ioc_type}|${i.indicator}`);
 }
 function contentHash(iocs) {
   return fnv(iocs.map((r) => IOC_COLUMNS.map((c) => r[c] ?? "").join("")).join("\n"));
@@ -3203,6 +3352,301 @@ async function pruneRunRecords(stateIds, log, max = PRUNE_BATCH) {
   } catch (err) {
     log(`retention skipped: ${errorMessage(err)}`);
     return 0;
+  }
+}
+
+// shared/hits.ts
+function toHits(rows) {
+  const num = (v) => typeof v === "number" ? v : Number(v) || 0;
+  const ts = (v) => {
+    const n = num(v);
+    return n > 0 && n < 1e11 ? n * 1e3 : n;
+  };
+  return rows.map((r) => ({
+    indicator: String(r.indicator ?? ""),
+    dataset: String(r.dataset ?? ""),
+    ioc_type: String(r.ioc_type ?? ""),
+    misp_event: String(r.misp_event ?? ""),
+    misp_score: num(r.misp_score),
+    misp_tlp: String(r.misp_tlp ?? ""),
+    misp_tags: String(r.misp_tags ?? ""),
+    misp_attr_uuid: String(r.misp_attr_uuid ?? ""),
+    hits: num(r.hits),
+    first_hit: ts(r.first_hit),
+    last_hit: ts(r.last_hit)
+  }));
+}
+
+// shared/kql.ts
+function kqlString(s) {
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function ident(s) {
+  return IDENT.test(s) ? s : `['${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}']`;
+}
+function fieldPath(field) {
+  const s = field.trim().replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
+  const segs = [];
+  let i = 0;
+  const lead = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(s);
+  if (lead) {
+    segs.push(lead[0]);
+    i = lead[0].length;
+  }
+  while (i < s.length) {
+    const rest = s.slice(i);
+    let m;
+    if (segs.length && (m = /^\.([A-Za-z_$][A-Za-z0-9_$]*)/.exec(rest)))
+      segs.push(m[1]);
+    else if ((m = /^\[\s*'((?:[^'\\]|\\.)*)'\s*\]/.exec(rest)) || (m = /^\[\s*"((?:[^"\\]|\\.)*)"\s*\]/.exec(rest)))
+      segs.push(m[1].replace(/\\(.)/g, "$1"));
+    else if (segs.length && (m = /^\[\s*(\d+)\s*\]/.exec(rest)))
+      segs.push(Number(m[1]));
+    else
+      return [s];
+    i += m[0].length;
+  }
+  return segs.length ? segs : [s];
+}
+function kqlField(field) {
+  return fieldPath(field).map((seg, n) => typeof seg === "number" ? `[${seg}]` : n === 0 ? ident(seg) : IDENT.test(seg) ? `.${seg}` : `['${seg.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}']`).join("");
+}
+function safePrefix(prefix) {
+  return isValidPrefix(prefix) ? prefix : sanitizePrefix(prefix);
+}
+var MAX_INLINE_INDICATORS = 500;
+function allFields(fields) {
+  return [...new Set(BUCKETS.flatMap((b) => fields[b] ?? []))];
+}
+var DETAIL_LIMIT = 1e3;
+function huntBody(o, raw) {
+  const f = allFields(o.fields);
+  const cands = f.length ? f.map((x) => `tostring(${kqlField(x)})`).join(", ") : "tostring(host)";
+  const lines = [
+    `| extend _misp_cands=pack_array(${cands})`,
+    "| mv-expand indicator=_misp_cands",
+    "| extend indicator=tostring(indicator)",
+    "| where isnotempty(indicator)"
+  ];
+  if (o.onlyIndicators?.length)
+    lines.push(`| where indicator in (${o.onlyIndicators.slice(0, MAX_INLINE_INDICATORS).map(kqlString).join(", ")})`);
+  lines.push(`| lookup ${safePrefix(o.prefix)}_all on indicator`, "| where isnotempty(misp_attr_uuid)");
+  if (o.matchesOnly)
+    return lines;
+  if (o.detail) {
+    lines.push(`| project _time, dataset, indicator, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid${raw ? ", _raw" : ""}`, "| sort by _time desc", `| limit ${DETAIL_LIMIT}`);
+  } else {
+    lines.push("| summarize hits=count(), first_hit=min(_time), last_hit=max(_time) by indicator, dataset, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid", "| sort by hits desc");
+  }
+  return lines;
+}
+function huntKql(o) {
+  const isView = new Set(o.views ?? []);
+  const plain = o.datasets.filter((d) => !isView.has(d));
+  const views = o.datasets.filter((d) => isView.has(d));
+  const source = (ds) => ds.length === 1 ? `dataset=${kqlString(ds[0])}` : `dataset in (${ds.map(kqlString).join(", ")})`;
+  if (!views.length) {
+    const ds = plain.length ? `dataset in (${plain.map(kqlString).join(", ")})` : 'dataset="main"';
+    return [ds, ...huntBody(o, true)].join("\n");
+  }
+  const [mainSrc, mainRaw, rest] = plain.length ? [source(plain), true, views] : [source([views[0]]), false, views.slice(1)];
+  if (!rest.length)
+    return [mainSrc, ...huntBody(o, mainRaw)].join("\n");
+  const lets = rest.map((v, i) => `let misp_view_${i + 1} = ${[source([v]), ...huntBody(o, false)].join("\n  ")};`);
+  const tail = o.matchesOnly ? [] : o.detail ? ["| sort by _time desc", `| limit ${DETAIL_LIMIT}`] : ["| sort by hits desc"];
+  return [...lets, mainSrc, ...huntBody(o, mainRaw), `| union ${rest.map((_, i) => `misp_view_${i + 1}`).join(", ")}`, ...tail].join("\n");
+}
+
+// shared/retro.ts
+var RETRO_KEEP = 200;
+var RETRO_GIVE_UP_MS = 6 * 36e5;
+var RETRO_MAX_DAYS = 365;
+function clampRetroDays(days) {
+  return Math.min(Math.max(1, Math.round(days || 1)), RETRO_MAX_DAYS);
+}
+function retroSettings(p) {
+  const r = p.retroHunt;
+  if (!r?.enabled || !r.datasets.length || !p.targets.search)
+    return void 0;
+  return { ...r, days: clampRetroDays(r.days) };
+}
+function retroQuery(p, r, fresh) {
+  const values = [...new Set([...fresh].sort((a, b) => b.misp_score - a.misp_score).map((i) => i.indicator))];
+  const used = values.slice(0, MAX_INLINE_INDICATORS);
+  return { query: huntKql({ prefix: p.prefix, datasets: r.datasets, fields: r.fields, onlyIndicators: used }), indicators: used.length, leftOut: values.length - used.length };
+}
+
+// shared/searchJob.ts
+var TERMINAL = ["completed", "failed", "canceled"];
+function jobsPath(rest = "") {
+  return `/m/${SEARCH_GROUP}/search/jobs${rest}`;
+}
+function parseStatus(raw) {
+  const r = raw;
+  const obj = Array.isArray(r?.items) ? r.items[0] : raw;
+  const status = String(obj?.status ?? "new").toLowerCase();
+  return { ...obj, status: status === "cancelled" ? "canceled" : status };
+}
+function parseResults(text) {
+  let meta = null;
+  const rows = [];
+  let skipped = 0;
+  text.split("\n").filter((l) => l.trim()).forEach((line, i) => {
+    try {
+      const obj = JSON.parse(line);
+      if (i === 0 && "isFinished" in obj && ("job" in obj || "totalEventCount" in obj))
+        meta = obj;
+      else
+        rows.push(obj);
+    } catch {
+      skipped++;
+    }
+  });
+  return { rows, meta, skipped };
+}
+async function createSearchJob(t, query, earliest, latest = "now", appId) {
+  const res = await t.send("POST", jobsPath(), { query, earliest, latest, ...appId ? { appId } : {} });
+  const id = res?.items?.[0]?.id ?? res?.id;
+  if (!id)
+    throw new Error("Search job was created but no job id came back.");
+  return id;
+}
+async function searchJobStatus(t, jobId) {
+  return parseStatus(await t.get(jobsPath(`/${encodeURIComponent(jobId)}/status`)));
+}
+function resultsPath(jobId, limit) {
+  return jobsPath(`/${encodeURIComponent(jobId)}/results?limit=${limit}&offset=0`);
+}
+
+// backend/sightings.ts
+var SIGHTINGS_BATCH = 25;
+var MISP_PACE_MS = 650;
+var MAX_ERRORS = 5;
+var LEDGER_MAX = 1500;
+var day = (ms) => new Date(ms).toISOString().slice(0, 10);
+var entry = (it) => `${it.uuid}@${day(it.timestamp ?? Date.now())}`;
+function validItems(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  return raw.filter((x) => !!x && typeof x === "object" && typeof x.uuid === "string" && x.uuid.length > 0 && !isManualUuid(x.uuid)).map((x) => ({ uuid: x.uuid, timestamp: Number.isFinite(x.timestamp) ? x.timestamp : void 0, type: x.type === 1 || x.type === 2 ? x.type : 0 })).slice(0, SIGHTINGS_BATCH);
+}
+async function sendStix(src, items, label, errors) {
+  if (src.kind === "taxii" && !src.taxii?.canWrite)
+    throw new Error(`The collection of ${src.name} is read-only for this account, so sightings cannot be written to it.`);
+  const objs = [];
+  const identities = /* @__PURE__ */ new Set();
+  const sent = items.filter((it) => it.uuid.startsWith("indicator--") || it.uuid.startsWith("observed-data--"));
+  for (const it of sent) {
+    const [identity, sighting] = sightingObject(it.uuid, it.timestamp ?? Date.now(), label);
+    if (!identities.has(identity.id)) {
+      identities.add(identity.id);
+      objs.push(identity);
+    }
+    objs.push(sighting);
+  }
+  if (!objs.length)
+    return [];
+  const r = await pushObjects(src, objs);
+  if (r.failure) {
+    errors.push(`${r.failure} sighting(s) rejected by the server`);
+    return [];
+  }
+  return sent;
+}
+async function sendMisp(src, items, label, errors) {
+  const sent = [];
+  for (const it of items) {
+    try {
+      await addSighting(src, it.uuid, label, Math.floor((it.timestamp ?? Date.now()) / 1e3), it.type ?? 0);
+      sent.push(it);
+    } catch (err) {
+      errors.push(`${it.uuid}: ${errorMessage(err)}`);
+      if (errors.length > MAX_ERRORS)
+        break;
+    }
+    await sleep(MISP_PACE_MS);
+  }
+  return sent;
+}
+function sightingsRefusal(src) {
+  if (src.kind === "feeds")
+    return "Public feeds are read-only; sightings cannot be sent back to them.";
+  if (src.kind === "stix-url" || src.kind === "demo-stix")
+    return "A STIX bundle is read-only; sightings cannot be sent back to it.";
+  return void 0;
+}
+async function recordSightings(src, rawItems, label = PRODUCER) {
+  const items = validItems(rawItems);
+  const ledger = await kvGetJson(K.sightings(src.id), []);
+  const already = new Set(ledger);
+  const fresh = items.filter((it) => !already.has(entry(it)));
+  const errors = [];
+  let sent = [];
+  const stix = src.kind === "taxii" || src.kind === "demo-taxii";
+  try {
+    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors);
+  } catch (err) {
+    errors.push(errorMessage(err));
+  }
+  if (sent.length)
+    await kvPutJson(K.sightings(src.id), fitList([...sent.map(entry), ...ledger].slice(0, LEDGER_MAX)));
+  return { sent: sent.length, skipped: items.length - fresh.length, requested: items.length, errors, demo: src.kind === "demo" || src.kind === "demo-taxii", stix };
+}
+
+// backend/retro.ts
+async function startRetroHunt(profile, fresh, runId, now, log) {
+  const r = retroSettings(profile);
+  if (!r || !fresh.length)
+    return;
+  const q = retroQuery(profile, r, fresh);
+  const rec = { profileId: profile.id, runId, status: "running", startedAt: now, days: r.days, datasets: r.datasets, indicators: q.indicators, leftOut: q.leftOut, query: q.query, hits: [] };
+  try {
+    rec.jobId = await createSearchJob(cribl, q.query, `-${r.days}d`, "now");
+    log(`Retro-hunt: searching the last ${r.days} day(s) of ${r.datasets.join(", ")} for ${q.indicators} new indicator(s)${q.leftOut ? ` (${q.leftOut} lower-scored left out)` : ""}; results on the next scheduler tick`);
+  } catch (err) {
+    rec.status = "failed";
+    rec.error = `Could not start the search: ${errorMessage(err)}`;
+    rec.finishedAt = Date.now();
+    log(`Retro-hunt not started: ${rec.error}`);
+  }
+  await kvPutJson(K.retro(profile.id), rec).catch((err) => log(`Retro-hunt record not saved: ${errorMessage(err)}`));
+}
+async function finish(rec, profile, sources, log) {
+  const st = await searchJobStatus(cribl, rec.jobId);
+  if (!TERMINAL.includes(st.status)) {
+    if (Date.now() - rec.startedAt < RETRO_GIVE_UP_MS)
+      return;
+    await cribl.send("PATCH", jobsPath(`/${encodeURIComponent(rec.jobId)}/cancel`)).catch(() => void 0);
+    Object.assign(rec, { status: "failed", error: "The search did not finish within 6 hours and was canceled. Narrow the datasets or the look-back.", finishedAt: Date.now() });
+  } else if (st.status !== "completed") {
+    Object.assign(rec, { status: "failed", error: `The search ended as ${st.status}.`, finishedAt: Date.now() });
+  } else {
+    const { rows, meta } = parseResults(await cribl.getText(resultsPath(rec.jobId, RETRO_KEEP)));
+    rec.hits = toHits(rows);
+    rec.matches = Number(meta?.totalEventCount ?? rows.length) || rows.length;
+    rec.status = "done";
+    rec.finishedAt = Date.now();
+    log(`Retro-hunt for ${profile?.name ?? rec.profileId}: ${rec.matches} match(es) across ${new Set(rec.hits.map((h) => h.indicator)).size} indicator(s)`);
+    const src = profile?.retroHunt?.autoSightings ? sources.find((s) => s.id === profile.sourceId) : void 0;
+    if (src && rec.hits.length && !sightingsRefusal(src)) {
+      const items = rec.hits.filter((h) => h.misp_attr_uuid).slice(0, SIGHTINGS_BATCH).map((h) => ({ uuid: h.misp_attr_uuid, timestamp: h.last_hit || Date.now() }));
+      const out = await recordSightings(src, items, `${PRODUCER} retro-hunt`);
+      rec.sightings = { sent: out.sent, skipped: out.skipped, errors: out.errors.slice(0, 5) };
+      log(`Retro-hunt sightings to ${src.name}: ${out.sent} sent, ${out.skipped} already reported${out.errors.length ? `, ${out.errors.length} error(s)` : ""}`);
+    }
+  }
+  await kvPutJson(K.retro(rec.profileId), rec);
+}
+async function collectRetroHunts(profiles, sources, log) {
+  for (const p of profiles) {
+    try {
+      const rec = await kvGetJson(K.retro(p.id), null);
+      if (rec?.status === "running" && rec.jobId)
+        await finish(rec, p, sources, log);
+    } catch (err) {
+      log(`Retro-hunt check for ${p.name} skipped: ${errorMessage(err)}`);
+    }
   }
 }
 
@@ -3348,6 +3792,8 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       await kvBulkPutJson(essentials);
     }
     await dropFallenRuns(runIndex, nextIndex.value, ctx.log);
+    if (run.added && prevIndex && run.status !== "failed")
+      await startRetroHunt(profile, cur.iocs.filter((i) => !prev.has(indicatorHash(i))), runId, ctx.now, say);
     say(`Run finished: ${run.status}`);
     return run;
   } catch (err) {
@@ -3414,6 +3860,8 @@ async function onRequest(request) {
       log(`profile ${p.id} failed before its run started: ${errorMessage(err)}`);
     }
   }
+  if (Date.now() < deadline)
+    await collectRetroHunts(profiles, sources, log);
   if (Date.now() < deadline)
     await pruneRunRecords(profiles.map((p) => p.id), log);
   log(`tick ${body.scheduleId ?? "manual"}: ran ${results.length} profile(s) in ${Date.now() - started} ms`);
