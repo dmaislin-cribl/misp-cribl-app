@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.3
+- **Open in Search** works again in installed apps, along with **Ask Billy**, dashboard links and other links that leave the app. The app's router had rewritten their URLs under the app's own path, so they opened a broken page instead of Cribl Search.
+- Lake history was verified live under the app's own identity: four feeds exported their daily snapshot (580 to 2,640 indicators each) after 1.11.2 added the export-to-Lake permission.
+
 ## 1.11.2
 - Lake history: the app now declares Search's export-to-Lake permission (`/m/default_search/search/srr/exportToLake`, GET). On 1.11.1 the daily snapshot could fail with "Not allowed to export data to lake dataset" when the app's backend ran it.
 - A refused export now says which permission is missing.
