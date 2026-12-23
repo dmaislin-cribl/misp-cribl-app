@@ -3375,7 +3375,8 @@ function toHits(rows) {
     misp_attr_uuid: String(r.misp_attr_uuid ?? ""),
     hits: num(r.hits),
     first_hit: ts(r.first_hit),
-    last_hit: ts(r.last_hit)
+    last_hit: ts(r.last_hit),
+    ...r.misp_known_then === "known" || r.misp_known_then === "before" || r.misp_known_then === "after" ? { misp_known_then: r.misp_known_then, first_known: ts(r.first_known), last_known: ts(r.last_known) } : {}
   }));
 }
 
@@ -3418,6 +3419,16 @@ function safePrefix(prefix) {
   return isValidPrefix(prefix) ? prefix : sanitizePrefix(prefix);
 }
 var MAX_INLINE_INDICATORS = 500;
+var HISTORY_JOIN_MAX = 5e4;
+function historyLet(dataset) {
+  return [
+    `let misp_known = dataset=${kqlString(dataset)}`,
+    "  | extend _misp_day=_time - _time % 86400",
+    "  | summarize first_known=min(_misp_day), last_known=max(_misp_day), misp_score=max(toint(misp_score)), ioc_type=max(ioc_type), misp_event=max(misp_event), misp_tlp=max(misp_tlp), misp_tags=max(misp_tags), misp_attr_uuid=max(misp_attr_uuid) by indicator",
+    "  | order by misp_score desc",
+    `  | limit ${HISTORY_JOIN_MAX};`
+  ].join("\n");
+}
 function allFields(fields) {
   return [...new Set(BUCKETS.flatMap((b) => fields[b] ?? []))];
 }
@@ -3433,17 +3444,26 @@ function huntBody(o, raw) {
   ];
   if (o.onlyIndicators?.length)
     lines.push(`| where indicator in (${o.onlyIndicators.slice(0, MAX_INLINE_INDICATORS).map(kqlString).join(", ")})`);
-  lines.push(`| lookup ${safePrefix(o.prefix)}_all on indicator`, "| where isnotempty(misp_attr_uuid)");
+  const pit = o.history ? ", misp_known_then, first_known, last_known" : "";
+  if (o.history)
+    lines.push("| join kind=inner misp_known on indicator", '| extend misp_known_then=case(_time < first_known, "before", _time < last_known + 86400, "known", "after")');
+  else
+    lines.push(`| lookup ${safePrefix(o.prefix)}_all on indicator`, "| where isnotempty(misp_attr_uuid)");
   if (o.matchesOnly)
     return lines;
   if (o.detail) {
-    lines.push(`| project _time, dataset, indicator, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid${raw ? ", _raw" : ""}`, "| sort by _time desc", `| limit ${DETAIL_LIMIT}`);
+    lines.push(`| project _time, dataset, indicator, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid${pit}${raw ? ", _raw" : ""}`, "| sort by _time desc", `| limit ${DETAIL_LIMIT}`);
   } else {
-    lines.push("| summarize hits=count(), first_hit=min(_time), last_hit=max(_time) by indicator, dataset, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid", "| sort by hits desc");
+    lines.push(`| summarize hits=count(), first_hit=min(_time), last_hit=max(_time) by indicator, dataset, ioc_type, misp_event, misp_score, misp_tlp, misp_tags, misp_attr_uuid${pit}`, "| sort by hits desc");
   }
   return lines;
 }
 function huntKql(o) {
+  const q = liveHuntKql(o);
+  return o.history ? `${historyLet(o.history)}
+${q}` : q;
+}
+function liveHuntKql(o) {
   const isView = new Set(o.views ?? []);
   const plain = o.datasets.filter((d) => !isView.has(d));
   const views = o.datasets.filter((d) => isView.has(d));

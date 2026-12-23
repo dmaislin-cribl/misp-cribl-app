@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.0
+- **Known at the time** hunt: with Lake history on, match past data against the daily intel snapshots instead of the live lookup, so indicators that have since expired count too. Each match is labeled **Already known** (the indicator was in the intel that day: a detection should have fired), **Before the intel** (what a retro-hunt finds) or **After withdrawn**. Matching is by UTC day; the 50,000 highest-scored indicators in the history are compared (a Cribl Search join limit). It can be scheduled with a notification like the other hunts.
+- Hunts shows a **Known then?** column and a summary of matches by label.
+
 ## 1.10.0
 - **Intel history in Cribl Lake** (opt-in per feed): the first sync of each UTC day copies the feed's live Search lookup into a Cribl Lake dataset, one row per indicator per day with `snapshot_day` and the feed. Ask later whether an indicator was in your intel on any past day, long after it expired. Cribl Search does the copy itself (`$vt_lookups` and `export`), so nothing is added to your Stream groups and no proxy is needed.
 - Turn it on in Guided setup › Distribute. **Check dataset** looks up `misp_intel_history` (or a name you choose); **Create dataset…** creates it (JSON, 365 days) after a confirmation that names it. The app never changes or deletes it, and Factory reset keeps it.

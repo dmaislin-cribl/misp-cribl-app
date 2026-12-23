@@ -1,4 +1,4 @@
-import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-lao3KjFr.js";import{r as c}from"./Bits-D5SAn7Q6.js";import{H as l,P as u,x as d}from"./index-B9Uh7558.js";var f=e(t(),1),p=`# MISP Intel Bridge
+import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-CQ9qhzsV.js";import{r as c}from"./Bits-D7ibvIyI.js";import{F as l,S as u,U as d}from"./index-CFl5u-c-.js";var f=e(t(),1),p=`# MISP Intel Bridge
 
 MISP Intel Bridge turns MISP instances, TAXII collections, STIX bundles and well-known public threat feeds into curated, always-current lookups for every Cribl product you run. You can run several feeds side by side. It works with Search alone, Stream alone, or any mix of Search, Stream, Edge and Lake. Cribl Detect is optional.
 
@@ -217,6 +217,16 @@ dataset="misp_intel_history"
 - **Cost:** about one row per live indicator per day per feed. Lake storage counts against your plan; set the retention on the dataset in Cribl Lake.
 
 No Stream source, route or proxy is involved: Search reads the lookup and writes to Lake itself.
+
+#### Known at the time {#known-at-the-time}
+
+Once a few days of snapshots exist, the **Known at the time** hunt on [Hunts](/hunts) matches past data against the history instead of the live lookup, so indicators that have since expired count too. Each match says what the intel knew when the event happened:
+
+- **Already known:** the indicator was in the intel that day. A detection should have fired; check why it did not.
+- **Before the intel:** the event came first, and the intel arrived later. This is what a retro-hunt finds.
+- **After withdrawn:** the indicator had already left the intel.
+
+Matching is by UTC day, since snapshots are daily, and uses the first and last day each indicator was in the history (a gap in between still counts as known). A Cribl Search join reads at most 50,000 rows, so the 50,000 highest-scored indicators in the history are compared. Like the other hunts, it can be scheduled as a saved search with a notification.
 
 ### Search dashboard {#dashboard}
 
@@ -438,4 +448,4 @@ Dataset view
 | lookup {{prefix}}_ip on indicator
 | where isnotempty(misp_attr_uuid) and misp_score >= 70
 | where misp_tlp in ("clear", "green")
-| project _time, src_ip, dest_ip, misp_event, misp_score, misp_tags`};function E(){return(0,m.jsxs)(`table`,{children:[(0,m.jsx)(`thead`,{children:(0,m.jsxs)(`tr`,{children:[(0,m.jsx)(`th`,{children:`Feed`}),(0,m.jsx)(`th`,{children:`What it holds`}),(0,m.jsx)(`th`,{children:`Base confidence`}),(0,m.jsx)(`th`,{children:`Key`})]})}),(0,m.jsx)(`tbody`,{children:d.map(e=>(0,m.jsxs)(`tr`,{children:[(0,m.jsxs)(`td`,{children:[(0,m.jsx)(`a`,{href:e.homepage,target:`_blank`,rel:`noreferrer`,children:e.name}),e.recommended?` (recommended)`:``]}),(0,m.jsx)(`td`,{children:`${e.about}. ${e.size}.`}),(0,m.jsx)(`td`,{children:e.confidence}),(0,m.jsx)(`td`,{children:e.needsKey?`Free abuse.ch Auth-Key`:`None`})]},e.id))})]})}function D(){let e=(0,f.useRef)(null),{hash:t}=n(),i=r(),{openWelcome:o}=u(),c=l().profiles[0]?.prefix??`misp`,d=(0,f.useMemo)(()=>w(p),[]);return(0,f.useEffect)(()=>{t&&window.setTimeout(()=>document.getElementById(t.slice(1))?.scrollIntoView({behavior:`smooth`,block:`start`}),50)},[t]),(0,m.jsxs)(`div`,{className:`docs-page`,children:[(0,m.jsx)(`div`,{className:`docs-page__reading`,children:(0,m.jsx)(s,{ref:e,children:(0,m.jsx)(_,{blocks:d,vars:{prefix:c},samples:T,directives:{"feed-table":(0,m.jsx)(E,{})},onLink:e=>{e===`#tour`?o():e.startsWith(`#`)?(document.getElementById(e.slice(1))?.scrollIntoView({behavior:`smooth`,block:`start`}),window.history.replaceState(null,``,e)):i(e)}})})}),(0,m.jsx)(`div`,{className:`docs-page__toc`,children:(0,m.jsx)(`div`,{className:`toc-sticky`,children:(0,m.jsx)(a,{contentRef:e,startingLevel:2,endingLevel:2})})})]})}export{D as default};
+| project _time, src_ip, dest_ip, misp_event, misp_score, misp_tags`};function E(){return(0,m.jsxs)(`table`,{children:[(0,m.jsx)(`thead`,{children:(0,m.jsxs)(`tr`,{children:[(0,m.jsx)(`th`,{children:`Feed`}),(0,m.jsx)(`th`,{children:`What it holds`}),(0,m.jsx)(`th`,{children:`Base confidence`}),(0,m.jsx)(`th`,{children:`Key`})]})}),(0,m.jsx)(`tbody`,{children:u.map(e=>(0,m.jsxs)(`tr`,{children:[(0,m.jsxs)(`td`,{children:[(0,m.jsx)(`a`,{href:e.homepage,target:`_blank`,rel:`noreferrer`,children:e.name}),e.recommended?` (recommended)`:``]}),(0,m.jsx)(`td`,{children:`${e.about}. ${e.size}.`}),(0,m.jsx)(`td`,{children:e.confidence}),(0,m.jsx)(`td`,{children:e.needsKey?`Free abuse.ch Auth-Key`:`None`})]},e.id))})]})}function D(){let e=(0,f.useRef)(null),{hash:t}=n(),i=r(),{openWelcome:o}=l(),c=d().profiles[0]?.prefix??`misp`,u=(0,f.useMemo)(()=>w(p),[]);return(0,f.useEffect)(()=>{t&&window.setTimeout(()=>document.getElementById(t.slice(1))?.scrollIntoView({behavior:`smooth`,block:`start`}),50)},[t]),(0,m.jsxs)(`div`,{className:`docs-page`,children:[(0,m.jsx)(`div`,{className:`docs-page__reading`,children:(0,m.jsx)(s,{ref:e,children:(0,m.jsx)(_,{blocks:u,vars:{prefix:c},samples:T,directives:{"feed-table":(0,m.jsx)(E,{})},onLink:e=>{e===`#tour`?o():e.startsWith(`#`)?(document.getElementById(e.slice(1))?.scrollIntoView({behavior:`smooth`,block:`start`}),window.history.replaceState(null,``,e)):i(e)}})})}),(0,m.jsx)(`div`,{className:`docs-page__toc`,children:(0,m.jsx)(`div`,{className:`toc-sticky`,children:(0,m.jsx)(a,{contentRef:e,startingLevel:2,endingLevel:2})})})]})}export{D as default};
