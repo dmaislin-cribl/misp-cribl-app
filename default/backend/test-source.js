@@ -1152,7 +1152,9 @@ function demoRestSearch(body, now) {
   const tags = body.tags ?? {};
   const or = (tags.OR ?? []).map((t) => t.toLowerCase());
   const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
-  const pubCut = Number(body.publish_timestamp ?? 0);
+  const pubRange = Array.isArray(body.publish_timestamp) ? body.publish_timestamp : [body.publish_timestamp ?? 0];
+  const pubCut = Number(pubRange[0] ?? 0);
+  const pubUntil = pubRange.length > 1 ? Number(pubRange[1]) : Infinity;
   let rows = attrs.filter((a) => {
     if (types.size && !types.has(a.type))
       return false;
@@ -1161,6 +1163,8 @@ function demoRestSearch(body, now) {
     if (body.to_ids === true && !a.to_ids)
       return false;
     if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    if (Number(a.Event?.publish_timestamp ?? 0) > pubUntil)
       return false;
     const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
     if (or.length && !or.some((t) => tn.includes(t)))
@@ -1347,6 +1351,17 @@ var KV_BULK_SAFE_BODY = 20 * 1024 * 1024;
 var PENDING_KEY = K.pending;
 
 // backend/platform.ts
+async function withTimeout(work, ms, onTimeout) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
@@ -2026,6 +2041,10 @@ async function get(url, preset, init = {}) {
   const text = await res.text();
   if (!res.ok)
     throw new FeedError(explain3(res.status, text, preset));
+  if (!text.trim())
+    throw new FeedError(`${preset.name} returned an empty response; lookups were left unchanged.`);
+  if (/^\s*<(?:!doctype\s+html|html)[\s>]/i.test(text))
+    throw new FeedError(`${preset.name} returned a web page instead of its feed; lookups were left unchanged.`);
   return text;
 }
 async function getJson(url, preset, init = {}) {
@@ -2143,11 +2162,19 @@ async function fetchFeeds(src, o) {
 }
 
 // backend/test-source.ts
+var TEST_BUDGET_MS = 5e4;
 async function onRequest(request) {
   const { source } = await request.json().catch(() => ({}));
   if (!source)
     return json({ ok: false, message: "source is required" }, 400);
   const t0 = Date.now();
+  return withTimeout(
+    test(source, t0),
+    TEST_BUDGET_MS,
+    () => json({ ok: false, message: `No answer within ${TEST_BUDGET_MS / 1e3} s. The server may be slow or unreachable from Cribl Cloud; check the URL and that its host is authorized in External API Access.`, ms: Date.now() - t0 })
+  );
+}
+async function test(source, t0) {
   try {
     if (source.kind === "feeds") {
       const now = Date.now();

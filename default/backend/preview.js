@@ -459,7 +459,7 @@ function mergeIoc(a, b) {
     misp_expires: !a.misp_expires || !b.misp_expires ? "" : a.misp_expires > b.misp_expires ? a.misp_expires : b.misp_expires
   };
 }
-function restSearchBody(profile, page, limit, cutoffEpochSec) {
+function restSearchBody(profile, page, limit, cutoffEpochSec, untilEpochSec) {
   const f = profile.filters;
   const body = {
     returnFormat: "json",
@@ -483,7 +483,7 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   if (Object.keys(tags).length)
     body.tags = tags;
   if (cutoffEpochSec)
-    body.publish_timestamp = cutoffEpochSec;
+    body.publish_timestamp = untilEpochSec ? [cutoffEpochSec, untilEpochSec] : cutoffEpochSec;
   return body;
 }
 
@@ -808,6 +808,17 @@ function errorMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function withTimeout(work, ms, onTimeout) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 var NOT_SENT = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ERR_APP_BROKER_REQUEST"]);
 var MAYBE_SENT = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ERR_APP_BROKER_RESPONSE"]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
@@ -1780,7 +1791,9 @@ function demoRestSearch(body, now) {
   const tags = body.tags ?? {};
   const or = (tags.OR ?? []).map((t) => t.toLowerCase());
   const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
-  const pubCut = Number(body.publish_timestamp ?? 0);
+  const pubRange = Array.isArray(body.publish_timestamp) ? body.publish_timestamp : [body.publish_timestamp ?? 0];
+  const pubCut = Number(pubRange[0] ?? 0);
+  const pubUntil = pubRange.length > 1 ? Number(pubRange[1]) : Infinity;
   let rows = attrs.filter((a) => {
     if (types.size && !types.has(a.type))
       return false;
@@ -1789,6 +1802,8 @@ function demoRestSearch(body, now) {
     if (body.to_ids === true && !a.to_ids)
       return false;
     if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    if (Number(a.Event?.publish_timestamp ?? 0) > pubUntil)
       return false;
     const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
     if (or.length && !or.some((t) => tn.includes(t)))
@@ -2522,6 +2537,10 @@ async function get(url, preset, init = {}) {
   const text = await res.text();
   if (!res.ok)
     throw new FeedError(explain3(res.status, text, preset));
+  if (!text.trim())
+    throw new FeedError(`${preset.name} returned an empty response; lookups were left unchanged.`);
+  if (/^\s*<(?:!doctype\s+html|html)[\s>]/i.test(text))
+    throw new FeedError(`${preset.name} returned a web page instead of its feed; lookups were left unchanged.`);
   return text;
 }
 async function getJson(url, preset, init = {}) {
@@ -2638,6 +2657,9 @@ async function fetchFeeds(src, o) {
   return { attrs, stats };
 }
 
+// backend/retention.ts
+var PRUNE_MIN_AGE_MS = 24 * 36e5;
+
 // shared/retro.ts
 var RETRO_GIVE_UP_MS = 6 * 36e5;
 
@@ -2676,7 +2698,7 @@ async function fetchAll(src, profile, ctx, opts = {}) {
     }
     if (Date.now() > ctx.deadline)
       throw new IncompleteReadError(`Time budget reached after ${page - 1} page(s); lookups were left unchanged and the next run rebuilds in full.`);
-    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff), ctx.now);
+    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff, Math.floor(ctx.now / 1e3)), ctx.now);
     all.push(...rows);
     if (rows.length < PAGE_SIZE)
       break;
@@ -2687,6 +2709,7 @@ async function fetchAll(src, profile, ctx, opts = {}) {
 
 // backend/preview.ts
 var PREVIEW_BUDGET_MS = 25e3;
+var PREVIEW_TIMEOUT_MS = 5e4;
 var DEFAULT_PAGES = 5;
 var MAX_PAGES2 = 20;
 var SAMPLE_ROWS = 200;
@@ -2703,6 +2726,10 @@ async function onRequest(request) {
     return json({ error: "Unknown source" }, 400);
   const now = Date.now();
   const pages = Math.min(Math.max(1, Number(body.maxPages) || DEFAULT_PAGES), MAX_PAGES2);
+  return withTimeout(run(body.profile, src, now, pages), PREVIEW_TIMEOUT_MS, () => json({ error: `The preview did not finish within ${PREVIEW_TIMEOUT_MS / 1e3} s: the source answered too slowly. Try again, or preview fewer pages.` }, 504));
+}
+async function run(profile, src, now, pages) {
+  const body = { profile };
   try {
     const attrs = await fetchAll(src, body.profile, { now, log: () => void 0, deadline: now + PREVIEW_BUDGET_MS }, { maxPages: pages, preview: true });
     const edits = body.profile.id ? await kvGetJson(K.edits(body.profile.id), null).catch(() => null) : null;

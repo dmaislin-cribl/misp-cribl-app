@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.12.2
+The remaining fixes from the full review.
+
+**Reading intel**
+- A public feed that answers with an empty response or a web page (a maintenance or captive-portal page) now fails the read and leaves its lookups unchanged, instead of withdrawing every indicator from that feed.
+- MISP reads with a time window are bounded by the run's start time, so an event published while the pages are read cannot shift later pages.
+- Feed previews and connection tests answer within 50 seconds with a reason, instead of being cut off by the endpoint timeout when a server is slow.
+- Loading the previous snapshot uses one paged KV scan instead of a burst of requests, which keeps large feeds further from the callback rate limit.
+
+**Safety**
+- Event titles, tags and organization names that start like a spreadsheet formula (`=`, `+`, `-`, `@`) are written with a leading `'` in the lookup files, so a downloaded lookup cannot run a formula. Indicators and IDs are unchanged.
+- Lookups: a hand edit or exclusion is not saved over a change made in another tab or by another user since the page loaded; the page reloads and asks you to check again. Re-adding an existing exclusion or hand-added indicator says so.
+- Run history cleanup never removes a run record less than a day old, closing a window where a run that had just finished could lose its record.
+
+**UI**
+- STIX Lab parses after a pause in typing, so editing a large bundle no longer stalls on every keystroke.
+- Quick add explains that CIDR ranges cannot be added by hand and points to the exclusion list.
+- Saving a connection without its credentials warns that a feed cannot read from it yet.
+- Dashboards over several Dataset views say that each view after the first counts up to 50,000 matched events.
+- Detect rules use the same lookup prefix cleanup as hunts.
+
 ## 1.12.1
 Fixes from a full review of the backend, shared logic and UI.
 

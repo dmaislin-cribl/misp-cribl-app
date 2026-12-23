@@ -456,6 +456,22 @@ async function kvGetJson(key2, fallback) {
     throw err;
   }
 }
+async function kvScanJson(prefix) {
+  const out = [];
+  let cursor;
+  for (let page = 0; page < 1e3; page++) {
+    const res = await sendJson("POST", "/kvstore/scan", { prefix, limit: 1e3, ...cursor ? { cursor } : {} }, { idempotent: true });
+    for (const it of res?.items ?? []) {
+      if (it.value === "" || it.value == null)
+        continue;
+      out.push({ key: it.key, value: typeof it.value === "string" ? JSON.parse(it.value) : it.value });
+    }
+    if (!res?.nextCursor)
+      break;
+    cursor = res.nextCursor;
+  }
+  return out;
+}
 async function kvPutJson(key2, value) {
   await call(kvPath(key2), { method: "PUT", headers: { "content-type": "text/plain" }, body: JSON.stringify(value) });
 }
@@ -966,10 +982,14 @@ function csvCell(v) {
   const s = v === null || v === void 0 ? "" : String(v);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
+var TEXT_COLUMNS = /* @__PURE__ */ new Set(["misp_category", "misp_tags", "misp_galaxies", "misp_event", "misp_org", "misp_source"]);
+function neutralizeFormula(s) {
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+}
 function toCsv(rows) {
   const lines = [IOC_COLUMNS.join(",")];
   for (const r of rows)
-    lines.push(IOC_COLUMNS.map((c) => csvCell(r[c])).join(","));
+    lines.push(IOC_COLUMNS.map((c) => csvCell(TEXT_COLUMNS.has(c) && typeof r[c] === "string" ? neutralizeFormula(r[c]) : r[c])).join(","));
   return `${lines.join("\n")}
 `;
 }
@@ -979,7 +999,7 @@ function groupByBucket(iocs) {
     out[i.ioc_type].push(i);
   return out;
 }
-function restSearchBody(profile, page, limit, cutoffEpochSec) {
+function restSearchBody(profile, page, limit, cutoffEpochSec, untilEpochSec) {
   const f = profile.filters;
   const body = {
     returnFormat: "json",
@@ -1003,7 +1023,7 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   if (Object.keys(tags).length)
     body.tags = tags;
   if (cutoffEpochSec)
-    body.publish_timestamp = cutoffEpochSec;
+    body.publish_timestamp = untilEpochSec ? [cutoffEpochSec, untilEpochSec] : cutoffEpochSec;
   return body;
 }
 
@@ -2252,7 +2272,9 @@ function demoRestSearch(body, now) {
   const tags = body.tags ?? {};
   const or = (tags.OR ?? []).map((t) => t.toLowerCase());
   const not = (tags.NOT ?? []).map((t) => t.toLowerCase());
-  const pubCut = Number(body.publish_timestamp ?? 0);
+  const pubRange = Array.isArray(body.publish_timestamp) ? body.publish_timestamp : [body.publish_timestamp ?? 0];
+  const pubCut = Number(pubRange[0] ?? 0);
+  const pubUntil = pubRange.length > 1 ? Number(pubRange[1]) : Infinity;
   let rows = attrs.filter((a) => {
     if (types.size && !types.has(a.type))
       return false;
@@ -2261,6 +2283,8 @@ function demoRestSearch(body, now) {
     if (body.to_ids === true && !a.to_ids)
       return false;
     if (pubCut && Number(a.Event?.publish_timestamp ?? 0) < pubCut)
+      return false;
+    if (Number(a.Event?.publish_timestamp ?? 0) > pubUntil)
       return false;
     const tn = (a.Tag ?? []).map((t) => t.name.toLowerCase());
     if (or.length && !or.some((t) => tn.includes(t)))
@@ -3022,6 +3046,10 @@ async function get(url, preset, init = {}) {
   const text = await res.text();
   if (!res.ok)
     throw new FeedError(explain3(res.status, text, preset));
+  if (!text.trim())
+    throw new FeedError(`${preset.name} returned an empty response; lookups were left unchanged.`);
+  if (/^\s*<(?:!doctype\s+html|html)[\s>]/i.test(text))
+    throw new FeedError(`${preset.name} returned a web page instead of its feed; lookups were left unchanged.`);
   return text;
 }
 async function getJson2(url, preset, init = {}) {
@@ -3327,7 +3355,16 @@ async function loadHashes(pid, index) {
     return [];
   if (index.hashes)
     return index.hashes;
-  const parts = await Promise.all(Array.from({ length: index.hashChunks ?? 0 }, (_, n) => kvGetJson(K.hashChunk(pid, n), [])));
+  const count = index.hashChunks ?? 0;
+  if (!count)
+    return [];
+  const prefix = `${K.hashChunk(pid, 0).replace(/0$/, "")}`;
+  const parts = Array.from({ length: count }, () => []);
+  for (const e of await kvScanJson(prefix)) {
+    const n = Number(e.key.slice(prefix.length));
+    if (Number.isInteger(n) && n >= 0 && n < count && Array.isArray(e.value))
+      parts[n] = e.value;
+  }
   return parts.flat();
 }
 function snapshotEntries(pid, iocs, hashes, index) {
@@ -3403,8 +3440,12 @@ async function releaseRunLock(pid, runId) {
 // backend/retention.ts
 var PRUNE_BATCH = 25;
 var RUN_PREFIX = "runs/";
-function orphanRunKeys(keys, keep) {
-  return keys.filter((k) => k.startsWith(RUN_PREFIX) && k !== K.runIndex && !keep.has(k.slice(RUN_PREFIX.length))).sort();
+var PRUNE_MIN_AGE_MS = 24 * 36e5;
+function orphanRunKeys(keys, keep, now = Date.now()) {
+  return keys.filter((k) => k.startsWith(RUN_PREFIX) && k !== K.runIndex && !keep.has(k.slice(RUN_PREFIX.length))).filter((k) => {
+    const started = Number(/^(\d{12,})-/.exec(k.slice(RUN_PREFIX.length))?.[1]);
+    return !Number.isFinite(started) || now - started >= PRUNE_MIN_AGE_MS;
+  }).sort();
 }
 async function listKeys(prefix) {
   const r = await sendJson("POST", "/kvstore/keys", { prefix }, { idempotent: true });
@@ -3420,9 +3461,9 @@ async function dropFallenRuns(before, after, log) {
 }
 async function pruneRunRecords(stateIds, log, max = PRUNE_BATCH) {
   try {
-    const [index, keys, states] = await Promise.all([
+    const keys = await listKeys(RUN_PREFIX);
+    const [index, states] = await Promise.all([
       kvGetJson(K.runIndex, []),
-      listKeys(RUN_PREFIX),
       Promise.all(stateIds.map((id) => kvGetJson(K.state(id), null).catch(() => null)))
     ]);
     const keep = /* @__PURE__ */ new Set([...index.map((r) => r.id), ...states.flatMap((s) => s?.lastRunId ? [s.lastRunId] : [])]);
@@ -3548,6 +3589,7 @@ function huntBody(o, raw) {
   }
   return lines;
 }
+var VIEW_MATCH_CAP = 5e4;
 function huntKql(o) {
   const q = liveHuntKql(o);
   return o.history ? `${historyLet(o.history, o.historyFeed)}
@@ -3565,7 +3607,7 @@ function liveHuntKql(o) {
   const [mainSrc, mainRaw, rest] = plain.length ? [source(plain), true, views] : [source([views[0]]), false, views.slice(1)];
   if (!rest.length)
     return [mainSrc, ...huntBody(o, mainRaw)].join("\n");
-  const lets = rest.map((v, i) => `let misp_view_${i + 1} = ${[source([v]), ...huntBody(o, false)].join("\n  ")};`);
+  const lets = rest.map((v, i) => `let misp_view_${i + 1} = ${[source([v]), ...huntBody(o, false), ...o.matchesOnly ? [`| limit ${VIEW_MATCH_CAP}`] : []].join("\n  ")};`);
   const tail = o.matchesOnly ? [] : o.detail ? ["| sort by _time desc", `| limit ${DETAIL_LIMIT}`] : ["| sort by hits desc"];
   return [...lets, mainSrc, ...huntBody(o, mainRaw), `| union ${rest.map((_, i) => `misp_view_${i + 1}`).join(", ")}`, ...tail].join("\n");
 }
@@ -3908,7 +3950,7 @@ async function fetchAll(src, profile, ctx, opts = {}) {
     }
     if (Date.now() > ctx.deadline)
       throw new IncompleteReadError(`Time budget reached after ${page - 1} page(s); lookups were left unchanged and the next run rebuilds in full.`);
-    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff), ctx.now);
+    const rows = await searchAttributes(src, restSearchBody(profile, page, PAGE_SIZE, cutoff, Math.floor(ctx.now / 1e3)), ctx.now);
     all.push(...rows);
     if (rows.length < PAGE_SIZE)
       break;
