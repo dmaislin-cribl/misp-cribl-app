@@ -3697,6 +3697,10 @@ function snapshotQuery(p, dataset, now) {
     `| export suppressPreviews=true to lake ${dataset}`
   ].join("\n");
 }
+function exportedRows(rows) {
+  const n = Math.max(...rows.map((r) => Number(r.totalEventsOut ?? r.eventsOut)).filter(Number.isFinite), -1);
+  return n >= 0 ? n : void 0;
+}
 
 // backend/history.ts
 async function startSnapshot(profile, now, log) {
@@ -3733,8 +3737,9 @@ async function finish2(rec, name, log) {
   } else {
     rec.status = "done";
     rec.finishedAt = Date.now();
-    const n = Number(st.eventsFound ?? st.eventsIn);
-    if (Number.isFinite(n) && n > 0)
+    const rows = parseResults(await cribl.getText(resultsPath(rec.jobId, 20)).catch(() => "")).rows;
+    const n = exportedRows(rows);
+    if (n !== void 0)
       rec.rows = n;
     log(`Lake history for ${name}: snapshot of ${rec.day} exported to ${rec.dataset}${rec.rows ? ` (${rec.rows} indicator(s))` : ""}`);
   }

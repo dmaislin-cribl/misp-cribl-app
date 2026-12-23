@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.1
+- Lake history: the Threat Pulse card now shows how many indicators each daily snapshot exported (read from the export's own result; the Search job status does not carry it).
+- Health alerts on Threat Pulse also flag a Lake history snapshot that failed, or none for two days while the feed kept syncing.
+- The Lake history setting estimates rows a day and the size over a year.
+- The indicator detail panel refreshes the retro-hunt result after each sync.
+- Lake history and the Known at the time hunt were verified live on a Cribl.Cloud workspace: dataset creation, the export, the history query, and matches split exactly at the snapshot day.
+
 ## 1.11.0
 - **Known at the time** hunt: with Lake history on, match past data against the daily intel snapshots instead of the live lookup, so indicators that have since expired count too. Each match is labeled **Already known** (the indicator was in the intel that day: a detection should have fired), **Before the intel** (what a retro-hunt finds) or **After withdrawn**. Matching is by UTC day; the 50,000 highest-scored indicators in the history are compared (a Cribl Search join limit). It can be scheduled with a notification like the other hunts.
 - Hunts shows a **Known then?** column and a summary of matches by label.
