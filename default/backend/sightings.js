@@ -53,6 +53,8 @@ var K = {
   retro: (pid) => `retro/${pid}`,
   /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
   history: (pid) => `history/${pid}`,
+  /** Latest Stream-hits-to-sightings window for a feed (see backend/streamHits.ts). */
+  streamHits: (pid) => `streamhits/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */

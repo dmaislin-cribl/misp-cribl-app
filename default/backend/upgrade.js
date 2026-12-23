@@ -50,6 +50,8 @@ var K = {
   retro: (pid) => `retro/${pid}`,
   /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
   history: (pid) => `history/${pid}`,
+  /** Latest Stream-hits-to-sightings window for a feed (see backend/streamHits.ts). */
+  streamHits: (pid) => `streamhits/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
@@ -157,6 +159,8 @@ function migrateProfile(p) {
     out.retroHunt = { ...out.retroHunt, days: clampRetroDays(out.retroHunt.days) };
   if (out.lakeHistory && !validDatasetId(out.lakeHistory.dataset))
     out.lakeHistory = { ...out.lakeHistory, enabled: false };
+  if (out.streamSightings)
+    out.streamSightings = { enabled: !!out.streamSightings.enabled, datasets: Array.isArray(out.streamSightings.datasets) ? [...new Set(out.streamSightings.datasets.filter((d2) => typeof d2 === "string" && d2))] : [] };
   return out;
 }
 function canonical(v) {

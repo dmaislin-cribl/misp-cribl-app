@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.12.0
+- **Stream hits as sightings** (opt-in per feed, Guided setup › Distribute): events the Pipeline Kit tags in Stream or Edge, once they land in a dataset Cribl Search can read (a Cribl Lake dataset, for example), are reported back to MISP or a writable TAXII collection. Every 15-minute scheduler tick searches the time since its last check, keeps only attributes still in the feed, and sends up to 25, each at most once a day through the same ledger as hunt sightings. Hits reach MISP within about 20 minutes.
+- Threat Pulse shows the last check and the latest Stream hits found, with the query one click away in Search.
+- The sightings tutorial covers the Stream path.
+
 ## 1.11.3
 - **Open in Search** works again in installed apps, along with **Ask Billy**, dashboard links and other links that leave the app. The app's router had rewritten their URLs under the app's own path, so they opened a broken page instead of Cribl Search.
 - Lake history was verified live under the app's own identity: four feeds exported their daily snapshot (580 to 2,640 indicators each) after 1.11.2 added the export-to-Lake permission.

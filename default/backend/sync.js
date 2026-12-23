@@ -116,6 +116,8 @@ var K = {
   retro: (pid) => `retro/${pid}`,
   /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
   history: (pid) => `history/${pid}`,
+  /** Latest Stream-hits-to-sightings window for a feed (see backend/streamHits.ts). */
+  streamHits: (pid) => `streamhits/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
@@ -3936,6 +3938,107 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
   }
 }
 
+// shared/streamHits.ts
+var STREAM_LAG_SEC = 300;
+var STREAM_FIRST_WINDOW_SEC = 3600;
+var STREAM_MAX_WINDOW_SEC = 86400;
+var STREAM_MIN_WINDOW_SEC = 60;
+var STREAM_GIVE_UP_MS = 36e5;
+var STREAM_HITS_LIMIT = 25;
+function canTakeSightings(src) {
+  return !!src && !["feeds", "stix-url", "demo-stix"].includes(src.kind) && !(src.kind === "taxii" && !src.taxii?.canWrite);
+}
+function streamSightingsSettings(p) {
+  const s = p.streamSightings;
+  return s?.enabled && s.datasets.length && p.targets.search ? s : void 0;
+}
+function nextWindow(prev, nowMs) {
+  const to = Math.floor(nowMs / 1e3) - STREAM_LAG_SEC;
+  const start = !prev ? to - STREAM_FIRST_WINDOW_SEC : prev.status === "done" ? prev.to : prev.from;
+  const from = Math.max(start, to - STREAM_MAX_WINDOW_SEC);
+  return to - from >= STREAM_MIN_WINDOW_SEC ? { from, to } : void 0;
+}
+function streamHitsKql(p, datasets) {
+  const ds = datasets.length === 1 ? `dataset=${kqlString(datasets[0])}` : `dataset in (${datasets.map(kqlString).join(", ")})`;
+  return [
+    ds,
+    '| where tostring(misp_hit) == "true"',
+    "| mv-expand misp_m=misp_matches",
+    "| extend misp_attr_uuid=tostring(misp_m.uuid)",
+    "| where isnotempty(misp_attr_uuid)",
+    "| summarize hits=count(), last_hit=max(_time) by misp_attr_uuid",
+    `| lookup ${safePrefix(p.prefix)}_all on misp_attr_uuid`,
+    "| where isnotempty(indicator)",
+    "| project misp_attr_uuid, indicator, ioc_type, hits, last_hit",
+    "| order by hits desc",
+    `| limit ${STREAM_HITS_LIMIT}`
+  ].join("\n");
+}
+function toStreamHits(rows) {
+  return rows.filter((r) => typeof r.misp_attr_uuid === "string" && r.misp_attr_uuid && typeof r.indicator === "string").map((r) => {
+    const t = Number(r.last_hit);
+    return {
+      misp_attr_uuid: r.misp_attr_uuid,
+      indicator: r.indicator,
+      ...typeof r.ioc_type === "string" ? { ioc_type: r.ioc_type } : {},
+      hits: Number(r.hits) || 0,
+      last_hit: Number.isFinite(t) && t > 0 ? Math.round(t < 1e11 ? t * 1e3 : t) : Date.now()
+    };
+  });
+}
+
+// backend/streamHits.ts
+async function finish3(rec, profile, src, log) {
+  const st = await searchJobStatus(cribl, rec.jobId);
+  if (!TERMINAL.includes(st.status)) {
+    if (Date.now() - rec.startedAt < STREAM_GIVE_UP_MS)
+      return false;
+    await cribl.send("PATCH", jobsPath(`/${encodeURIComponent(rec.jobId)}/cancel`)).catch(() => void 0);
+    Object.assign(rec, { status: "failed", error: "The search did not finish within an hour and was canceled. The next tick retries the same window.", finishedAt: Date.now() });
+  } else if (st.status !== "completed") {
+    Object.assign(rec, { status: "failed", error: `The search ended as ${st.status}. The next tick retries the same window.`, finishedAt: Date.now() });
+  } else {
+    rec.hits = toStreamHits(parseResults(await cribl.getText(resultsPath(rec.jobId, STREAM_HITS_LIMIT))).rows);
+    if (rec.hits.length) {
+      const out = await recordSightings(src, rec.hits.map((h) => ({ uuid: h.misp_attr_uuid, timestamp: h.last_hit })), `${PRODUCER} Stream hits`);
+      rec.sightings = { sent: out.sent, skipped: out.skipped, errors: out.errors.slice(0, 5) };
+      rec.lastFound = { at: Date.now(), from: rec.from, to: rec.to, hits: rec.hits, sightings: rec.sightings };
+      log(`Stream hits for ${profile.name}: ${rec.hits.length} attribute(s) seen; sightings to ${src.name}: ${out.sent} sent, ${out.skipped} already reported${out.errors.length ? `, ${out.errors.length} error(s)` : ""}`);
+    }
+    rec.status = "done";
+    rec.finishedAt = Date.now();
+  }
+  await kvPutJson(K.streamHits(profile.id), rec);
+  return true;
+}
+async function collectStreamHits(profiles, sources, now, log) {
+  for (const p of profiles) {
+    const s = streamSightingsSettings(p);
+    const src = sources.find((x) => x.id === p.sourceId);
+    if (!p.enabled || !s || !canTakeSightings(src))
+      continue;
+    try {
+      const prev = await kvGetJson(K.streamHits(p.id), null);
+      if (prev?.status === "running" && prev.jobId && !await finish3(prev, p, src, log))
+        continue;
+      const w = nextWindow(prev, now);
+      if (!w)
+        continue;
+      const query = streamHitsKql(p, s.datasets);
+      const rec = { profileId: p.id, status: "running", ...w, datasets: s.datasets, startedAt: now, query, ...prev?.lastFound ? { lastFound: prev.lastFound } : {} };
+      try {
+        rec.jobId = await createSearchJob(cribl, query, w.from, w.to);
+      } catch (err) {
+        Object.assign(rec, { status: "failed", error: `Could not start the search: ${errorMessage(err)}`, finishedAt: Date.now() });
+        log(`Stream hits for ${p.name} not searched: ${rec.error}`);
+      }
+      await kvPutJson(K.streamHits(p.id), rec);
+    } catch (err) {
+      log(`Stream hits for ${p.name} skipped: ${errorMessage(err)}`);
+    }
+  }
+}
+
 // backend/sync.ts
 var RUN_BUDGET_MS = 78e4;
 async function onRequest(request) {
@@ -3978,6 +4081,8 @@ async function onRequest(request) {
     await collectRetroHunts(profiles, sources, log);
   if (Date.now() < deadline)
     await collectSnapshots(profiles, log);
+  if (Date.now() < deadline)
+    await collectStreamHits(profiles, sources, now, log);
   if (Date.now() < deadline)
     await pruneRunRecords(profiles.map((p) => p.id), log);
   log(`tick ${body.scheduleId ?? "manual"}: ran ${results.length} profile(s) in ${Date.now() - started} ms`);
