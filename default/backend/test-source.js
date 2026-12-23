@@ -1263,6 +1263,8 @@ var K = {
   onboarding: (userKey) => `onboarding/${userKey}`,
   /** Latest automatic retro-hunt for a feed (see backend/retro.ts). */
   retro: (pid) => `retro/${pid}`,
+  /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
+  history: (pid) => `history/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.0
+- **Intel history in Cribl Lake** (opt-in per feed): the first sync of each UTC day copies the feed's live Search lookup into a Cribl Lake dataset, one row per indicator per day with `snapshot_day` and the feed. Ask later whether an indicator was in your intel on any past day, long after it expired. Cribl Search does the copy itself (`$vt_lookups` and `export`), so nothing is added to your Stream groups and no proxy is needed.
+- Turn it on in Guided setup › Distribute. **Check dataset** looks up `misp_intel_history` (or a name you choose); **Create dataset…** creates it (JSON, 365 days) after a confirmation that names it. The app never changes or deletes it, and Factory reset keeps it.
+- Threat Pulse shows the latest snapshot with **Query the history**; each indicator's detail panel has the point-in-time query for that indicator. A failed snapshot says why (exporting to Lake needs a Search Admin or Editor) and is retried by the next sync.
+- New tutorial: Keep a daily history of your intel in Lake.
+
 ## 1.9.0
 - **Pipeline Kit install**: install the generated pipeline and its hit route in a Stream group or Edge fleet in one click, after a confirmation that names both. The hit route goes at the top; other routes are never edited or moved. The install then shows in Review and deploy like the lookups. **Check coverage** lists which pipelines and routes already use the feed's lookups. Choose **Hit route** (drop non-hits, send hits to a destination) or **Pre-processing** mode.
 - **Per-group limits**: for each Stream group or Edge fleet, choose which indicator types it gets and a row cap that keeps the highest-scored indicators, with a memory estimate and a warning for large Edge lookups.

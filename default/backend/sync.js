@@ -114,6 +114,8 @@ var K = {
   onboarding: (userKey) => `onboarding/${userKey}`,
   /** Latest automatic retro-hunt for a feed (see backend/retro.ts). */
   retro: (pid) => `retro/${pid}`,
+  /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
+  history: (pid) => `history/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
@@ -3650,6 +3652,86 @@ async function collectRetroHunts(profiles, sources, log) {
   }
 }
 
+// shared/history.ts
+var HISTORY_GIVE_UP_MS = 3 * 36e5;
+function validDatasetId(id) {
+  return /^[A-Za-z][A-Za-z0-9_]{0,511}$/.test(id);
+}
+function historySettings(p) {
+  const h = p.lakeHistory;
+  if (!h?.enabled || !validDatasetId(h.dataset) || !p.targets.search)
+    return void 0;
+  return h;
+}
+function utcDay(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+function snapshotDue(rec, now) {
+  return !rec || rec.day !== utcDay(now) || rec.status === "failed";
+}
+function snapshotQuery(p, dataset, now) {
+  return [
+    `dataset="$vt_lookups" lookupFile=${kqlString(`${p.prefix}_all`)}`,
+    "| project-away dataset, lookupFile",
+    `| extend _time=${Math.floor(now / 1e3)}, snapshot_day=${kqlString(utcDay(now))}, misp_feed=${kqlString(p.id)}, misp_feed_name=${kqlString(p.name)}`,
+    `| export suppressPreviews=true to lake ${dataset}`
+  ].join("\n");
+}
+
+// backend/history.ts
+async function startSnapshot(profile, now, log) {
+  const h = historySettings(profile);
+  if (!h)
+    return;
+  try {
+    const prev = await kvGetJson(K.history(profile.id), null);
+    if (!snapshotDue(prev, now))
+      return;
+    const query = snapshotQuery(profile, h.dataset, now);
+    const rec = { profileId: profile.id, day: utcDay(now), dataset: h.dataset, status: "running", startedAt: now, query };
+    try {
+      rec.jobId = await createSearchJob(cribl, query, "-1h", "now");
+      log(`Lake history: exporting today's ${profile.prefix}_all snapshot to ${h.dataset}; result on the next scheduler tick`);
+    } catch (err) {
+      Object.assign(rec, { status: "failed", error: `Could not start the export: ${errorMessage(err)}`, finishedAt: Date.now() });
+      log(`Lake history not started: ${rec.error}`);
+    }
+    await kvPutJson(K.history(profile.id), rec);
+  } catch (err) {
+    log(`Lake history skipped: ${errorMessage(err)}`);
+  }
+}
+async function finish2(rec, name, log) {
+  const st = await searchJobStatus(cribl, rec.jobId);
+  if (!TERMINAL.includes(st.status)) {
+    if (Date.now() - rec.startedAt < HISTORY_GIVE_UP_MS)
+      return;
+    await cribl.send("PATCH", jobsPath(`/${encodeURIComponent(rec.jobId)}/cancel`)).catch(() => void 0);
+    Object.assign(rec, { status: "failed", error: "The export did not finish within 3 hours and was canceled. The next sync tries again.", finishedAt: Date.now() });
+  } else if (st.status !== "completed") {
+    Object.assign(rec, { status: "failed", error: `The export ended as ${st.status}. Exporting to Lake needs a Search Admin or Editor; check that the dataset exists.`, finishedAt: Date.now() });
+  } else {
+    rec.status = "done";
+    rec.finishedAt = Date.now();
+    const n = Number(st.eventsFound ?? st.eventsIn);
+    if (Number.isFinite(n) && n > 0)
+      rec.rows = n;
+    log(`Lake history for ${name}: snapshot of ${rec.day} exported to ${rec.dataset}${rec.rows ? ` (${rec.rows} indicator(s))` : ""}`);
+  }
+  await kvPutJson(K.history(rec.profileId), rec);
+}
+async function collectSnapshots(profiles, log) {
+  for (const p of profiles) {
+    try {
+      const rec = await kvGetJson(K.history(p.id), null);
+      if (rec?.status === "running" && rec.jobId)
+        await finish2(rec, p.name, log);
+    } catch (err) {
+      log(`Lake history check for ${p.name} skipped: ${errorMessage(err)}`);
+    }
+  }
+}
+
 // backend/engine.ts
 var PAGE_SIZE = 1e3;
 var MAX_PAGES = 200;
@@ -3794,6 +3876,8 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     await dropFallenRuns(runIndex, nextIndex.value, ctx.log);
     if (run.added && prevIndex && run.status !== "failed")
       await startRetroHunt(profile, cur.iocs.filter((i) => !prev.has(indicatorHash(i))), runId, ctx.now, say);
+    if (run.targets.some((t) => t.kind === "search" && t.file === allLookupFile(profile.prefix) && t.ok))
+      await startSnapshot(profile, ctx.now, say);
     say(`Run finished: ${run.status}`);
     return run;
   } catch (err) {
@@ -3862,6 +3946,8 @@ async function onRequest(request) {
   }
   if (Date.now() < deadline)
     await collectRetroHunts(profiles, sources, log);
+  if (Date.now() < deadline)
+    await collectSnapshots(profiles, log);
   if (Date.now() < deadline)
     await pruneRunRecords(profiles.map((p) => p.id), log);
   log(`tick ${body.scheduleId ?? "manual"}: ran ${results.length} profile(s) in ${Date.now() - started} ms`);

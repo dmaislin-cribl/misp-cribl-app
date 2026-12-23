@@ -59,6 +59,9 @@ policies:
     actions: ['GET', 'POST']
   - object: '/m/default_search/search/saved/*'
     actions: ['GET', 'PATCH', 'DELETE']
+  # Intel history in Lake: list Lake datasets, and create the history dataset after a confirmation. Never updated or deleted.
+  - object: '/products/lake/lakes/*/datasets'
+    actions: ['GET', 'POST']
   # The feed's Search dashboard (misp_intel_<prefix>): created, or replaced after a confirmation, from Hunts; removed by Factory reset.
   - object: '/m/default_search/search/dashboards'
     actions: ['GET', 'POST']

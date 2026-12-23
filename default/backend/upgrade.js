@@ -48,6 +48,8 @@ var K = {
   onboarding: (userKey) => `onboarding/${userKey}`,
   /** Latest automatic retro-hunt for a feed (see backend/retro.ts). */
   retro: (pid) => `retro/${pid}`,
+  /** Latest daily Lake history snapshot for a feed (see backend/history.ts). */
+  history: (pid) => `history/${pid}`,
   /** Indicator-day pairs already sent as sightings to a source, so retries never count twice. */
   sightings: (sourceId) => `sightings/${sourceId}`,
   /** KV schema version and the last upgrade-hook migration (see shared/migrate.ts). */
@@ -105,6 +107,12 @@ function defaultProfile(id, sourceId, now) {
 }
 var TICK_SLACK = 5 * 6e4;
 
+// shared/history.ts
+var HISTORY_GIVE_UP_MS = 3 * 36e5;
+function validDatasetId(id) {
+  return /^[A-Za-z][A-Za-z0-9_]{0,511}$/.test(id);
+}
+
 // shared/retro.ts
 var RETRO_GIVE_UP_MS = 6 * 36e5;
 var RETRO_MAX_DAYS = 365;
@@ -147,6 +155,8 @@ function migrateProfile(p) {
   }
   if (out.retroHunt)
     out.retroHunt = { ...out.retroHunt, days: clampRetroDays(out.retroHunt.days) };
+  if (out.lakeHistory && !validDatasetId(out.lakeHistory.dataset))
+    out.lakeHistory = { ...out.lakeHistory, enabled: false };
   return out;
 }
 function canonical(v) {

@@ -25,12 +25,13 @@ MISP Intel Bridge is a Cribl app for operationalizing threat intelligence from M
   * Absolute exclusion list: values no feed ever publishes (for example `8.8.8.8`), whatever MISP, TAXII or a public feed sends and even when added by hand. Single IPs, CIDR ranges, domains, domains with their subdomains, or exact URLs, email addresses and hashes.
   * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP. Hunts can search Dataset views (Cribl Search 4.21.1 and later) next to datasets.
   * Automatic retro-hunt (opt-in): after each sync that adds indicators, one Search job looks back up to 365 days for just the new ones; Threat Pulse shows the matches, and they can be sent as sightings automatically.
+  * Intel history in Lake (opt-in): once a day, Cribl Search copies the feed's live lookup into a Cribl Lake dataset (created by the app after a confirmation), so you can ask whether an indicator was in your intel on any past day. No Stream config needed.
   * Search dashboard: one click on Hunts creates a Cribl Search dashboard for the feed (matches over time, top indicators, TLP, datasets, ATT&CK).
   * Detect page: a readiness check, ready-made Detect rules per OCSF class (network, DNS, HTTP, file hashes, email) tuned to your score and TLP, and a versioned lookup contract (`docs/LOOKUP_SCHEMA.md`).
   * Open in Search: every query the app shows or runs (hunts, Distribution and Docs samples, the Lookups check) opens in the Cribl Search UI in a new tab, ready to run.
   * Ask Billy: open a Billy investigation in Cribl Search, already briefed on the app's lookups, to sweep your data, explain the intel, investigate an indicator or a hunt, draft a Detect rule or build dashboard panels.
   * Pipeline Kit: generated Stream and Edge pipeline and hit route that flag MISP hits in flight. Install both in a group after a confirmation that names them (existing routes are never edited or moved), review and deploy them like the lookups, and check which pipelines already use the lookups.
-  * Built-in learning: an introduction wizard on first launch, Help on every page, twenty hands-on tutorials with saved progress, and full in-app documentation.
+  * Built-in learning: an introduction wizard on first launch, Help on every page, twenty-one hands-on tutorials with saved progress, and full in-app documentation.
 * Intended users:
   * Security engineers, detection engineers, threat-intel analysts and Cribl platform owners.
 * Works with:
@@ -175,6 +176,7 @@ For a TAXII server or STIX URL, Connections generates the entry the same way: it
 | Hunt for MISP indicators in your data | Core | 10 min | Search |
 | Schedule a nightly sweep with an alert | Core | 5 min | Search |
 | Retro-hunt new indicators automatically | Core | 5 min | Search |
+| Keep a daily history of your intel in Lake | Advanced | 5 min | Search, Lake |
 | Build a threat-intel dashboard in Search | Core | 3 min | Search |
 | Enrich data in flight with Stream or Edge | Advanced | 15 min | Stream or Edge |
 | Sync a STIX/TAXII feed | Core | 10 min | Search |
@@ -251,6 +253,7 @@ Calls use the declared policies. If a call is not allowed, the page explains wha
 | GET, PATCH, DELETE | `/api/v1/m/default_search/search/saved/{id}` | Update scheduled hunts; delete them only in Remove demo data and Factory reset |
 | GET, POST | `/api/v1/m/default_search/search/dashboards` | Create the feed's intel dashboard |
 | GET, PATCH, DELETE | `/api/v1/m/default_search/search/dashboards/{id}` | Replace it after a confirmation; delete it only in Remove demo data and Factory reset |
+| GET, POST | `/api/v1/products/lake/lakes/{lake}/datasets` | List Lake datasets, and create the history dataset after a confirmation (never updated or deleted) |
 | GET, POST | `/api/v1/m/default_search/notifications` | Alert on hunt hits |
 | GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Remove demo data and Factory reset |
 | GET | `/api/v1/notification-targets` | List notification targets |
@@ -301,7 +304,7 @@ The Demo MISP, the Demo TAXII feed and the Demo STIX bundle make no external cal
 
 * App KV store: sources, profiles, hunts, run history (last 60 runs; each run deletes the record it pushes out of the list, and the 15-minute scheduler removes up to 25 older leftover records per tick, such as those kept by versions before 1.8.0), audit trail (last 300 entries, append-only: it can be cleared as a whole, which is itself recorded, but entries cannot be deleted one by one), per-profile state and a bounded indicator snapshot for the explorer.
 * Hand edits per feed in `cfg/edits/<feedId>` (up to 500 additions and removals per feed), and the absolute exclusion list, shared by all feeds, in `cfg/exclusions` (up to 2,000 entries). Every sync re-applies both.
-* The latest automatic retro-hunt per feed in `retro/<feedId>`, and the storage format version in `meta/schema` (written by the upgrade hook).
+* The latest automatic retro-hunt per feed in `retro/<feedId>`, the latest Lake history snapshot in `history/<feedId>`, and the storage format version in `meta/schema` (written by the upgrade hook).
 * Per-user onboarding state in the app KV store: whether the introduction was seen and which tutorials are complete.
 * Encrypted KV: one credential per MISP, TAXII or STIX URL connection (the full header value the proxy injects), and the optional abuse.ch Auth-Key shared by Public threat feeds connections.
 * Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only), one set per feed. Search lookups are in memory or on disk (per feed); Stream and Edge lookups are always in memory.
