@@ -1225,6 +1225,10 @@ var K = {
   sources: "cfg/sources",
   profiles: "cfg/profiles",
   hunts: "cfg/hunts",
+  /** Indicators added to or removed from a feed's lookups by hand (see shared/edits.ts). */
+  edits: (pid) => `cfg/edits/${pid}`,
+  /** Values never published by any feed (see shared/exclusions.ts). */
+  exclusions: "cfg/exclusions",
   state: (pid) => `state/${pid}`,
   snapIndex: (pid) => `snap/${pid}/index`,
   snapChunk: (pid, n) => `snap/${pid}/${n}`,

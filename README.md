@@ -17,13 +17,17 @@ MISP Intel Bridge is a Cribl app for operationalizing threat intelligence from M
   * STIX out: export the curated set as a STIX 2.1 bundle with stable ids, share it to a writable TAXII collection on every sync, and send hunt sightings to TAXII as STIX sighting objects.
   * STIX Lab: paste or open a bundle and see exactly what it would publish, before connecting a feed.
   * Explainable curation: published events and detection attributes only, warning lists, TLP ceilings, confidence scores and per-type indicator lifetimes. Every held-back indicator has a visible reason.
-  * Scheduled, reconciled sync: per-profile schedules (hourly, every 4 hours, daily) plus a nightly full rebuild, so expired or withdrawn indicators disappear everywhere.
-  * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets, with separate TLP ceilings per target. Stream and Edge lookups are saved each sync and go live when you review, commit and deploy them in the app (see Committing and Deploying to Stream and Edge).
+  * Scheduled, reconciled sync: per-profile schedules (hourly, every 4 hours, daily) plus a nightly full rebuild, so expired or withdrawn indicators disappear everywhere. Every sync reads the feed's whole time window from the source (not just what changed), so changes made in MISP (to_ids turned off, tags, deletions) show up at the next sync.
+  * Distribution to Cribl Search (live immediately), Stream Worker Groups and Edge Fleets, with separate TLP ceilings per target. Search lookups can be kept in memory (default) or stored on disk with an index on `indicator`, for large feeds. Stream and Edge lookups are saved each sync and go live when you review, commit and deploy them in the app (see Committing and Deploying to Stream and Edge).
   * Threat Pulse overview: live indicators, changes per run, noise held back, freshness, top events, tags, ATT&CK techniques, TLP and confidence mix, and product coverage. With several feeds, All feeds counts each indicator once, lists every feed with its status, and shows how many indicators more than one source reports.
   * Indicator explorer with filters and full MISP context.
-  * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP.
+  * Lookups page: add an indicator to a feed's lookups by hand for a quick test (with an expiry), or hold one back, then check it in Search in one click. Hand edits are re-applied at every sync, so they survive full refreshes, and each one can be undone.
+  * Absolute exclusion list: values no feed ever publishes (for example `8.8.8.8`), whatever MISP, TAXII or a public feed sends and even when added by hand. Single IPs, CIDR ranges, domains, domains with their subdomains, or exact URLs, email addresses and hashes.
+  * Hunts: scheduled sweeps, retro-hunts and single-indicator lookups generated as KQL, run in place, scheduled as Cribl Search saved searches with notifications, and sightings sent back to MISP. Hunts can search Dataset views (Cribl Search 4.21.1 and later) next to datasets.
+  * Open in Search: every query the app shows or runs (hunts, Distribution and Docs samples, the Lookups check) opens in the Cribl Search UI in a new tab, ready to run.
+  * Ask Billy: open a Billy investigation in Cribl Search, already briefed on the app's lookups, to sweep your data, explain the intel, investigate an indicator or a hunt, draft a Detect rule or build dashboard panels.
   * Pipeline Kit: generated Stream and Edge pipeline and route JSON that flags MISP hits in flight.
-  * Built-in learning: an introduction wizard on first launch, Help on every page, fifteen hands-on tutorials with saved progress, and full in-app documentation.
+  * Built-in learning: an introduction wizard on first launch, Help on every page, eighteen hands-on tutorials with saved progress, and full in-app documentation.
 * Intended users:
   * Security engineers, detection engineers, threat-intel analysts and Cribl platform owners.
 * Works with:
@@ -44,7 +48,7 @@ MISP Intel Bridge is a Cribl app for operationalizing threat intelligence from M
 * Required permissions or roles: an admin installs and shares the app. The app calls only the Cribl API paths listed below, so it works with Strict mode on or off. It recognizes Cribl Detect by Detect's detection datasets (`sec_ocsf_detection_*`) in Search.
 * Required external systems or APIs: none for the demo feeds. Public threat feeds need outbound HTTPS to the feed hosts, which ship with the app. For your own intel, a MISP instance, TAXII server or STIX bundle URL reachable from Cribl.Cloud over HTTPS.
 * Required configuration values: for MISP, the base URL and an API key for a user with read access (and sightings permission if you send sightings). For TAXII, the discovery URL or API root and the sign-in the server needs.
-* Known limits or prerequisites: private IP addresses are blocked for outbound calls. The IOC explorer shows up to 30,000 indicators per profile; lookups hold the full set.
+* Known limits or prerequisites: private IP addresses are blocked for outbound calls. The IOC explorer shows up to 30,000 indicators per profile; lookups hold the full set. Dataset views in hunts need Cribl Search 4.21.1 or later; on earlier versions the hunt picker lists datasets only.
 
 ## Installation
 
@@ -108,14 +112,14 @@ Then choose **Commit & Deploy** (or **Commit only**, then **Deploy** later). The
 **Automatic deploy (opt-in, per group).** In **Guided setup › Distribute**, under each feed's Stream and Edge targets, tick **Commit and deploy <group> automatically after each sync** for the Worker Groups and Fleets you want automated. After every sync the app then commits only its own lookup files in those groups and deploys them, with no review. It never includes other saved changes, and it skips the deploy (leaving it for your review, with the reason in the banner and the run log) when the group has commits by others that are not deployed yet, because a deploy would make those live too. Groups you do not tick keep the review flow above. **Settings › Stream and Edge deploys** lists which groups are automated.
 
 ### Removing the Demo Data
-While any built-in demo feed (Demo MISP, Demo TAXII feed, Demo STIX bundle) is set up, a **Demo intel is active** banner on every page reminds you that hunts and pipelines match sample data. **Remove demo data…** (in the banner, or **Settings › Demo data**) lists exactly what it will remove and then removes the demo connections, their feeds and hunts (with the hunts' scheduled searches and notifications), the demo feeds' lookups in Search, Stream and Edge, and their stored state. It matches the demo feeds' exact lookup file names, so other feeds (for example `misp_2_*` or `osint_*`) are never touched. Search deletions are live at once. For Stream and Edge, the confirmation lists each group with deletions and a **commit and deploy the deletions right after** checkbox (ticked for groups where the feed had automatic deploy on, and unavailable where others' undeployed commits would go live too); unticked groups keep the deletions saved for you to review and deploy. Run history and the audit trail are kept.
+While any built-in demo feed (Demo MISP, Demo TAXII feed, Demo STIX bundle) is set up, a **Demo intel is active** banner on every page reminds you that hunts and pipelines match sample data. **Remove demo data…** (in the banner, or **Settings › Demo data**) lists exactly what it will remove and then removes the demo connections, their feeds and hunts (with the hunts' scheduled searches and notifications), the demo feeds' lookups in Search, Stream and Edge, and their stored state. It matches the demo feeds' exact lookup file names, so other feeds (for example `misp_2_*` or `osint_*`) are never touched. It also deletes the demo feeds' hand edits (the absolute exclusion list is shared by all feeds and is kept). Search deletions are live at once. For Stream and Edge, the confirmation lists each group with deletions and a **commit and deploy the deletions right after** checkbox (ticked for groups where the feed had automatic deploy on, and unavailable where others' undeployed commits would go live too); unticked groups keep the deletions saved for you to review and deploy. Run history and the audit trail are kept.
 
 ### Starting Over (Factory Reset)
 To start again from nothing, open **Settings › Factory reset**. The app scans for everything it created and lists it, and nothing is deleted until you type `RESET`. It then:
 * stops every scheduled sync;
 * deletes its lookups in Search, and in every Stream Worker Group and Edge Fleet. Search deletions are live at once; for Stream and Edge, groups you tick in the confirmation (**commit and deploy the deletions right after**; pre-ticked where a feed had automatic deploy on) get a commit of only the app's deleted files, deployed at once; the rest stay saved and the reset ends with **Review and deploy Stream/Edge deletions**. It finds the lookups by the `misp-intel-bridge` tag the app puts on every lookup it writes, plus the files its run history says it published;
 * deletes the scheduled hunt saved searches (`misp_hunt_*`) and their notifications in Cribl Search;
-* erases all app data: feeds, connections, hunts, run history, audit trail, snapshots, tutorial progress and the encrypted credentials (MISP and TAXII keys, abuse.ch Auth-Key).
+* erases all app data: feeds, connections, hunts, hand edits, the absolute exclusion list, run history, audit trail, snapshots, tutorial progress and the encrypted credentials (MISP and TAXII keys, abuse.ch Auth-Key).
 
 Lookups, searches and notifications the app did not create are never touched, and nothing changes on your MISP, TAXII servers or the public feeds. If a step fails (for example, a group is offline), the result lists what was not removed; run Factory reset again to finish. Detections or pipelines that use the deleted lookups stop matching until a new feed publishes them again.
 
@@ -137,6 +141,7 @@ Sources (MISP, TAXII, STIX bundle URLs, Public threat feeds and the demos) are m
 | TAXII collection | For TAXII | Chosen from the collections discovery lists; writable collections can receive sightings and shares | `Indicators` | shared |
 | Curation rules | Yes | Published only, to_ids only, warning lists, types, minimum confidence, highest TLP, tags, lifetimes | defaults are safe | per profile |
 | Targets | Yes | Search, Stream Worker Groups, Edge Fleets, an optional TAXII collection to share to, TLP ceilings | Search only | per profile |
+| Lookup storage | No | How Cribl Search stores the feed's lookups: Memory (default; loaded whole, fastest for small and medium feeds) or Disk (queried from disk through an index on `indicator`, for large feeds). Stream and Edge lookups are always in memory | Memory | per profile |
 | Lookup prefix | Yes | Name prefix for lookups, unique per feed. New feeds get `misp`, `taxii`, `stix` or `osint` (with `_2`, `_3` if taken) | `misp` → `misp_ip.csv`, `misp_all.csv` | per profile |
 | Schedule | Yes | Hourly, every 4 hours, daily at an hour, or manual | Hourly | per profile |
 
@@ -147,7 +152,7 @@ For a TAXII server or STIX URL, Connections generates the entry the same way: it
 ## How To Use
 
 ### Introduction, Help And Tutorials
-* Introduction: on your first visit, a five-step introduction explains what the app does, shows the Cribl products it found in your organization, walks through a sync, and explains the safety rules. You can then go to Guided setup, Tutorials or Threat Pulse. Replay it any time from Help or Tutorials.
+* Introduction: on your first visit, a seven-step interactive introduction explains what the app does, shows the Cribl products it found in your organization, walks through a sync stage by stage (select a stage to read more), shows how to tune and test lookups and investigate in Search and with Billy, and explains the safety rules. Move with Next or the arrow keys. You can then go to Guided setup, Tutorials or Threat Pulse. Replay it any time from Help or Tutorials.
 * Help: every page has a Help button in its header. It explains what the page shows, gives tips, links to the related tutorials and opens the right section of the documentation.
 * Tutorials: short, hands-on walkthroughs with links that take you to the right page for each step. Your progress is saved per user, and some tutorials complete themselves when the app sees the result.
 * Documentation: the last item in the navigation. It covers getting started, what each page is for, the lookup schema, scoring, scheduling, hunting KQL, connecting MISP, using the intel in Cribl Detect, security, FAQ, troubleshooting and a glossary.
@@ -161,6 +166,9 @@ For a TAXII server or STIX URL, Connections generates the entry the same way: it
 | Move from the demo feeds to live intel | Core | 5 min | Search |
 | Sync public threat feeds without a MISP server | Start here | 5 min | Search |
 | Explore and triage indicators | Core | 5 min | Search |
+| Test a lookup with an indicator of your own | Core | 3 min | Search |
+| Make sure a value is never in a threat lookup | Core | 3 min | Nothing |
+| Investigate with Billy | Core | 5 min | Search |
 | Hunt for MISP indicators in your data | Core | 10 min | Search |
 | Schedule a nightly sweep with an alert | Core | 5 min | Search |
 | Enrich data in flight with Stream or Edge | Advanced | 15 min | Stream or Edge |
@@ -188,6 +196,22 @@ Tutorials that need a product you do not have are still shown, marked with what 
 * Run a Scheduled sweep hunt over your main dataset.
 * Open Tutorials to see what to try next.
 
+### Managing Lookups
+Open **Lookups** in the menu (after Indicators) and pick a feed. The page shows the indicators live, how many were added by hand (live and expired), how many were removed by hand, and how many entries the absolute exclusion list holds.
+
+* **Quick test (add by hand).** Under **Change an indicator**, type an IP address, domain, URL, file hash or email address; the type is detected for you. Choose an expiry (1 hour, 24 hours, 7 days or never) and an optional note, then **Add and publish**. The confirmation names the change and the lookups that will be replaced; the app then saves the edit and syncs the feed. After the sync it checks the value in Search with a read-only query (`print indicator="…" | lookup <prefix>_all on indicator | project …`) and shows whether it was found, with **Open in Search** and **Ask Billy** links. **Check in Search** runs the same check at any time, and **Hunt for it** opens Hunts for that indicator. Indicators added by hand are published with `misp_source` "Manual entry (MISP Intel Bridge)", `misp_type` `manual`, score 100, TLP clear and their expiry in `misp_expires`. Once expired, the next sync drops them. If the source already publishes the same value, its own row (with richer context) is kept. Sightings are never sent for indicators added by hand.
+* **Remove by hand.** Choose **Remove**, type the value and **Remove and publish**. It is held back at every sync, even if the source still sends it, with the reason "Removed by hand in the app". The Indicators drawer has **Remove from lookups**, which opens this page with the value filled in. The value must be of a type the feed publishes.
+* **Hand edits.** The **Hand edits** table lists every addition and removal, who made it and when it expires. Undo one (with a confirmation) and the feed syncs again.
+* **Absolute exclusion list.** Values entered here are never published by any feed, whatever MISP, TAXII or a public feed sends, and even when someone adds them by hand. It is stronger than warning lists, which a feed can turn off. An entry can be a single IP address (IPv4 or IPv6; it also matches URLs whose host is that address), a CIDR range (IPv4 /8 or narrower, IPv6 /16 or narrower), a domain such as `example.com` (that domain, and URLs and email addresses on it), `*.example.com` (the domain and every subdomain), or an exact URL, email address or file hash. The list is shared by all feeds and holds up to 2,000 entries. Saving it asks for confirmation but does not sync: each feed applies it at its next sync, and matching indicators are held back with the reason "On the absolute exclusion list". Use **Full refresh** to apply it to a feed at once.
+* **Full refresh.** Fetches the feed's whole time window from the source again, curates it, applies the hand edits and the exclusion list, and replaces every lookup even if nothing changed. Every regular sync is a full fetch too, so hand edits and exclusions, which live in the app's KV store, survive every refresh.
+* **Lookup storage.** In **Guided setup › Distribute**, under Cribl Search, **Lookup storage** chooses Memory (default) or Disk. Disk lookups are created with an index on `indicator`, and the sync waits up to 20 seconds for Search to import and index them; a lookup still indexing after that is reported as such and answers once indexing finishes. Memory converts to disk in place. Disk cannot convert back, so switching back to memory deletes and recreates the feed's own Search lookups at the next sync. The sync confirmation shows "in memory" or "stored on disk" for the Search lookups.
+
+### Hunting In Search
+* **Nested fields.** Fields to match can be nested paths, such as OCSF's `dst_endpoint.ip`. Dots and brackets both work (`dst_endpoint.ip`, `dst_endpoint['ip']`, `answers[0].rdata`), and keys that are not plain names keep brackets (`http['x-forwarded-for']`). The default IP fields include `src_endpoint.ip` and `dst_endpoint.ip`. The Pipeline Kit reads the same paths in Stream and Edge.
+* **Datasets and Dataset views.** The hunt dataset picker lists your Search datasets and, on Cribl Search 4.21.1 and later, your Dataset views, labeled "(Dataset view)". The generated KQL never mixes a view into a dataset filter: datasets share one `dataset in (…)` filter, and each additional view runs in its own `let` subquery that is matched and summarized on its own, then combined with `union`. A view searches within its own time range, and drill-downs from a view have no `_raw` field.
+* **Open in Search.** The hunt's query card, the Distribution sample, the Docs samples and the Lookups check each have an **Open in Search** link that opens the query in the Cribl Search UI in a new tab and runs it (hunts with their own look-back).
+* **Ask Billy.** Cribl Search's AI assistant, Billy, can investigate with the app's lookups. Customer-installed Apps cannot use the Billy sidebar (Cribl honors that channel only for Cribl-owned Apps), so **Ask Billy** opens a new Billy investigation in Cribl Search in a new tab. Each prompt starts with a briefing on the app's feeds and lookup names, columns, how to join them, what the exclusion list and manual entries mean, and that Billy should only read data (changes are made in the app), followed by the task. You find it on Threat Pulse (**Sweep my data**, **Explain the intel**, **Draft a Detect rule**, **Build dashboard panels**), on Hunts (explain this hunt), and in the Indicators drawer and the Lookups check (investigate this indicator). Only feeds that publish to Search are included.
+
 ## Permissions
 
 Calls use the declared policies. If a call is not allowed, the page explains what is missing and the rest of the app keeps working.
@@ -198,11 +222,13 @@ Calls use the declared policies. If a call is not allowed, the page explains wha
 |---|---|---|
 | GET | `/api/v1/master/groups` | Detect Search, Stream Worker Groups and Edge Fleets |
 | GET, PUT, POST | `/api/v1/m/{group}/system/lookups` | Upload and create MISP lookups |
-| GET, PATCH, DELETE | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace the app's lookups; delete them only in Remove demo data and Factory reset |
+| GET, PATCH, DELETE | `/api/v1/m/{group}/system/lookups/{id}` | Read and replace the app's lookups, and check a disk lookup's indexing; delete them only in Remove demo data and Factory reset, or to recreate the app's own Search lookup when its storage changes from disk back to memory |
 | GET | `/api/v1/version/status`, `/api/v1/version/diff` | Review: list a group's uncommitted files and show the diff of the app's files |
 | POST | `/api/v1/version/commit` | Commit only the app's lookup files (`.csv` and `.yml`) in a Stream or Edge group, when you choose Commit in the review |
 | PATCH | `/api/v1/master/groups/{group}/deploy` | Deploy that commit, when you choose Deploy in the review |
 | GET | `/api/v1/m/default_search/search/datasets` | List datasets for hunts |
+| GET | `/api/v1/m/default_search/search/datasets/{id}` | Read a dataset |
+| GET | `/api/v1/m/default_search/search/dataset/views` | List Dataset views for hunts (Cribl Search 4.21.1 and later; read only) |
 | GET, POST | `/api/v1/m/default_search/search/jobs` | Run hunts |
 | GET, PATCH | `/api/v1/m/default_search/search/jobs/{id}` | Hunt status, results and cancel |
 | GET, POST | `/api/v1/m/default_search/search/saved` | Schedule hunts as saved searches |
@@ -211,7 +237,9 @@ Calls use the declared policies. If a call is not allowed, the page explains wha
 | GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Remove demo data and Factory reset |
 | GET | `/api/v1/notification-targets` | List notification targets |
 
-Every action that creates or replaces something (lookups, saved searches, notifications, sightings, deletes) asks for confirmation first and names exactly what will change.
+Every action that creates or replaces something (lookups, hand edits, the exclusion list, saved searches, notifications, sightings, deletes) asks for confirmation first and names exactly what will change.
+
+**Open in Search** and **Ask Billy** are links to the Cribl Search UI (`/search/new?q=…` and `/search/agent?q=…` on your Cribl host), opened in a new tab; they call no API from the app.
 
 ## External API Access
 
@@ -253,10 +281,11 @@ The Demo MISP, the Demo TAXII feed and the Demo STIX bundle make no external cal
 
 ## Data And Storage
 
-* App KV store: sources, profiles, hunts, run history (last 60 runs), audit trail (last 300 entries, append-only: it can be cleared as a whole, which is itself recorded, but entries cannot be deleted one by one), per-profile state and a bounded indicator snapshot for the explorer.
+* App KV store: sources, profiles, hunts, run history (last 60 runs; each run deletes the record it pushes out of the list, and the 15-minute scheduler removes up to 25 older leftover records per tick, such as those kept by versions before 1.8.0), audit trail (last 300 entries, append-only: it can be cleared as a whole, which is itself recorded, but entries cannot be deleted one by one), per-profile state and a bounded indicator snapshot for the explorer.
+* Hand edits per feed in `cfg/edits/<feedId>` (up to 500 additions and removals per feed), and the absolute exclusion list, shared by all feeds, in `cfg/exclusions` (up to 2,000 entries). Every sync re-applies both.
 * Per-user onboarding state in the app KV store: whether the introduction was seen and which tutorials are complete.
 * Encrypted KV: one credential per MISP, TAXII or STIX URL connection (the full header value the proxy injects), and the optional abuse.ch Auth-Key shared by Public threat feeds connections.
-* Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only), one set per feed.
+* Cribl lookups: `<prefix>_<type>.csv` per indicator type and `<prefix>_all.csv` (Search only), one set per feed. Search lookups are in memory or on disk (per feed); Stream and Edge lookups are always in memory.
 * Data is shared by everyone the app is shared with. Uninstalling removes the app's KV store; published lookups and scheduled saved searches stay until you remove them.
 
 ## Support
@@ -273,6 +302,10 @@ This app is a proof of concept for demos and evaluations, including the Cribl De
 * STIX patterns a lookup cannot express exactly (CIDR ranges, LIKE/MATCHES, sequences, time windows, Sigma/YARA) are held back, not converted.
 * Indicators withdrawn from a shared TAXII collection are not revoked there; shared indicators carry valid_until so they expire.
 * TAXII sharing needs TAXII 2.1. The STIX export uses TAXII-independent TLP 2.0 marking definitions, included in each bundle.
+* Ask Billy cannot use the Billy sidebar: Cribl honors that channel only for Cribl-owned Apps, so the app opens a new Billy investigation in Cribl Search in a new tab instead. Prompts are capped at 3,500 characters, and Billy only reads data; changes to the lookups are made in the app.
+* Search lookups cannot convert from disk back to memory, so switching a feed's lookup storage back to Memory deletes and recreates its Search lookups at the next sync. Edge does not support disk lookups; Stream and Edge lookups are always in memory.
+* Dataset views in hunts: a view has no `_raw` field (drill-downs from a view leave it out), searches within its own time range, and each additional view runs in its own `union` subquery, of which Cribl Search keeps the first 50,000 events. The app matches and summarizes inside each subquery to stay well below that.
+* Hand edits apply to one feed and to the types it publishes; the absolute exclusion list applies to every feed, at each feed's next sync.
 
 ## Troubleshooting
 
@@ -297,6 +330,19 @@ Check:
 
 ### A Sync Failed
 The previous lookups stay in place. Open Activity for the run log.
+
+### An Indicator Added By Hand Is Not In The Lookups
+Check:
+* The value is not on the absolute exclusion list: the Lookups page warns about it and the exclusion list always wins.
+* The hand edit has not expired (the Hand edits table shows the expiry; the next sync after it drops the indicator).
+* The feed publishes that type: an edit needs a type that is ticked in the feed's curation settings.
+* The feed publishes to Search: the Lookups check queries `<prefix>_all` in Cribl Search.
+
+### An Indicator Still Appears After I Excluded It
+The exclusion list applies at each feed's next sync. Use **Full refresh** on the Lookups page to apply it to a feed now. The run log shows "Absolute exclusion list: held back N indicator(s)".
+
+### A Disk Lookup Shows "Still Indexing"
+Search was still importing or indexing the disk lookup when the sync's 20-second wait ended. It answers once indexing finishes. If Search reports an indexing error, that lookup is marked as failed in the run.
 
 ### Stream Or Edge Pipelines Do Not See New Indicators
 The lookups are saved but not deployed yet. Open **Review and deploy…** from the banner or Distribution and choose **Commit & Deploy**. If the deploy button is disabled, the group has commits by others that were never deployed: check them and tick the confirmation, or use **Commit only** and ask their owner to deploy the group.
@@ -331,6 +377,9 @@ Main sources: `src/` (UI), `backend/` (sync, preview, test-source, sightings, pl
 src/        UI: pages, components, API/KV/search clients
 backend/    backend functions bundled by apps build
 shared/     curation rules, STIX parser and export, demo MISP, TAXII and STIX feeds, public feed catalog, KQL and pipeline generators
+            edits.ts (hand edits), exclusions.ts (absolute exclusion list), billy.ts (Ask Billy prompts)
+src/pages/Lookups.tsx       Lookups page: quick test, hand edits, exclusion list, full refresh
+src/lib/lookupEdits.ts      load and save hand edits and the exclusion list; the Search check query
 config/     backend.yml, policies.yml, proxies.yml, schedules.yml
 README.md
 ```

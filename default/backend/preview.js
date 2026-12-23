@@ -8,9 +8,9 @@ var __export = (target, all) => {
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
-    for (let key of __getOwnPropNames(from))
-      if (!__hasOwnProp.call(to, key) && key !== except)
-        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    for (let key2 of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key2) && key2 !== except)
+        __defProp(to, key2, { get: () => from[key2], enumerable: !(desc = __getOwnPropDesc(from, key2)) || desc.enumerable });
   }
   return to;
 };
@@ -350,7 +350,7 @@ function curate(attrs, opts) {
         drop(indicator, a.type, "low_score", `Score ${score} is below the minimum ${f.minScore}`);
         continue;
       }
-      const key = `${bucket}|${indicator}`;
+      const key2 = `${bucket}|${indicator}`;
       const ioc = {
         indicator,
         ioc_type: bucket,
@@ -369,8 +369,8 @@ function curate(attrs, opts) {
         misp_expires: expires ? new Date(expires).toISOString() : "",
         misp_source: opts.sourceName
       };
-      const prev = merged.get(key);
-      merged.set(key, prev ? mergeIoc(prev, ioc) : ioc);
+      const prev = merged.get(key2);
+      merged.set(key2, prev ? mergeIoc(prev, ioc) : ioc);
     }
   }
   const iocs = [...merged.values()].sort((a, b) => a.ioc_type.localeCompare(b.ioc_type) || b.misp_score - a.misp_score || a.indicator.localeCompare(b.indicator));
@@ -423,6 +423,224 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   return body;
 }
 
+// shared/edits.ts
+var MANUAL_UUID_PREFIX = "manual-";
+var MANUAL_SOURCE = "Manual entry (MISP Intel Bridge)";
+function normalizeIndicator(bucket, value) {
+  const v = value.trim();
+  return bucket === "domain" || bucket === "email" || bucket === "hash" || bucket === "ip" && v.includes(":") ? v.toLowerCase() : v;
+}
+var key = (bucket, indicator) => `${bucket}|${indicator}`;
+function hash32(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++)
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+function manualIoc(a) {
+  const at = new Date(a.at).toISOString();
+  return {
+    indicator: a.indicator,
+    ioc_type: a.bucket,
+    misp_type: "manual",
+    misp_category: "Manual entry",
+    misp_score: 100,
+    misp_tlp: "clear",
+    misp_tags: a.expiresAt ? "manual|test" : "manual",
+    misp_galaxies: "",
+    misp_event: a.note || "Added by hand",
+    misp_event_uuid: "",
+    misp_attr_uuid: `${MANUAL_UUID_PREFIX}${hash32(key(a.bucket, a.indicator))}`,
+    misp_org: a.by,
+    misp_first_seen: at,
+    misp_last_seen: at,
+    misp_expires: a.expiresAt ? new Date(a.expiresAt).toISOString() : "",
+    misp_source: MANUAL_SOURCE
+  };
+}
+function activeEdits(edits, profile, now) {
+  const types = new Set(profile.filters.buckets);
+  return {
+    add: (edits?.add ?? []).filter((a) => types.has(a.bucket) && !(a.expiresAt && a.expiresAt <= now)),
+    remove: edits?.remove ?? []
+  };
+}
+function applyEdits(iocs, edits, profile, now, drop) {
+  const live = activeEdits(edits, profile, now);
+  const removed = new Map(live.remove.map((r) => [key(r.bucket, r.indicator), r]));
+  const out = [];
+  let removedCount = 0;
+  for (const i of iocs) {
+    const r = removed.get(key(i.ioc_type, i.indicator));
+    if (r) {
+      removedCount++;
+      drop?.(i.indicator, i.misp_type, "manual", r.note ? `Removed by ${r.by}: ${r.note}` : `Removed by ${r.by}`);
+    } else
+      out.push(i);
+  }
+  const have = new Set(out.map((i) => key(i.ioc_type, i.indicator)));
+  let added = 0;
+  for (const a of live.add) {
+    const k = key(a.bucket, a.indicator);
+    if (removed.has(k) || have.has(k))
+      continue;
+    have.add(k);
+    out.push(manualIoc(a));
+    added++;
+  }
+  const byBucket = Object.fromEntries(BUCKETS.map((b) => [b, 0]));
+  for (const i of out)
+    byBucket[i.ioc_type]++;
+  return { iocs: out, added, removed: removedCount, byBucket };
+}
+function withEdits(cur, edits, profile, now) {
+  const suppressed = [...cur.suppressed];
+  const r = applyEdits(cur.iocs, edits, profile, now, (indicator, misp_type, reason, detail) => suppressed.push({ indicator, misp_type, reason, detail }));
+  const bySuppress = { ...cur.bySuppress };
+  if (r.removed)
+    bySuppress.manual = (bySuppress.manual ?? 0) + r.removed;
+  return { ...cur, iocs: r.iocs, byBucket: r.byBucket, suppressed, bySuppress, manualAdded: r.added, manualRemoved: r.removed };
+}
+
+// shared/exclusions.ts
+function ipv4(s) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m)
+    return void 0;
+  const p = m.slice(1).map(Number);
+  if (p.some((n) => n > 255))
+    return void 0;
+  return p.reduce((a, n) => a << 8n | BigInt(n), 0n);
+}
+function ipv6(s) {
+  let v = s.toLowerCase();
+  if (!v.includes(":") || !/^[0-9a-f:.]+$/.test(v))
+    return void 0;
+  const tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v);
+  if (tail) {
+    const n = ipv4(tail[1]);
+    if (n === void 0)
+      return void 0;
+    v = `${v.slice(0, -tail[1].length)}${(n >> 16n).toString(16)}:${(n & 0xffffn).toString(16)}`;
+  }
+  const halves = v.split("::");
+  if (halves.length > 2)
+    return void 0;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0 || halves.length === 1 && head.length !== 8)
+    return void 0;
+  const parts = [...head, ...Array(fill).fill("0"), ...rest];
+  if (parts.length !== 8 || parts.some((p) => !/^[0-9a-f]{1,4}$/.test(p)))
+    return void 0;
+  return parts.reduce((a, p) => a << 16n | BigInt(parseInt(p, 16)), 0n);
+}
+function ipValue(s) {
+  const four = ipv4(s);
+  if (four !== void 0)
+    return { n: four, bits: 32 };
+  const six = ipv6(s);
+  return six !== void 0 ? { n: six, bits: 128 } : void 0;
+}
+var DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
+function parseExclusion(raw) {
+  const v = raw.trim();
+  if (!v)
+    return { error: "Enter a value." };
+  if (/\s/.test(v))
+    return { error: "One value per entry, without spaces." };
+  const cidr = /^([^/]+)\/(\d{1,3})$/.exec(v);
+  if (cidr && !v.includes("://")) {
+    const ip3 = ipValue(cidr[1]);
+    const len = Number(cidr[2]);
+    if (!ip3)
+      return { error: `${cidr[1]} is not an IP address.` };
+    if (len > ip3.bits)
+      return { error: `A /${len} range is too long for ${ip3.bits === 32 ? "IPv4" : "IPv6"}.` };
+    if (len < (ip3.bits === 32 ? 8 : 16))
+      return { error: `A /${len} range is too broad to exclude; use /${ip3.bits === 32 ? 8 : 16} or narrower.` };
+    const mask = (1n << BigInt(ip3.bits)) - 1n ^ (1n << BigInt(ip3.bits - len)) - 1n;
+    return { kind: "cidr", value: v.toLowerCase(), rule: { kind: "ip", bits: ip3.bits, base: ip3.n & mask, mask } };
+  }
+  const ip2 = ipValue(v);
+  if (ip2)
+    return { kind: "ip", value: v.toLowerCase(), rule: { kind: "ip", bits: ip2.bits, base: ip2.n, mask: (1n << BigInt(ip2.bits)) - 1n } };
+  const lower = v.toLowerCase();
+  if (lower.startsWith("*.")) {
+    const d = lower.slice(2);
+    if (!DOMAIN.test(d))
+      return { error: `${d} is not a domain.` };
+    if (!d.includes(".") || d.split(".").length < 2)
+      return { error: "Too broad: name a registered domain, such as *.example.com." };
+    return { kind: "subdomains", value: lower, rule: { kind: "domain", domain: d, subdomains: true } };
+  }
+  if (DOMAIN.test(lower))
+    return { kind: "domain", value: lower, rule: { kind: "domain", domain: lower, subdomains: false } };
+  if (v.includes("*"))
+    return { error: "Wildcards are only supported as a leading *. on a domain." };
+  return { kind: "exact", value: /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : lower, rule: { kind: "exact", value: /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : lower } };
+}
+function hostOf(bucket, indicator) {
+  if (bucket === "domain")
+    return indicator.toLowerCase();
+  if (bucket === "email")
+    return indicator.split("@")[1]?.toLowerCase();
+  if (bucket === "url") {
+    const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(indicator);
+    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase() : void 0;
+  }
+  return void 0;
+}
+function exclusionMatcher(list) {
+  const rules = (list?.entries ?? []).flatMap((e) => {
+    const p = parseExclusion(e.value);
+    return "error" in p ? [] : [{ e, rule: p.rule }];
+  });
+  if (!rules.length)
+    return () => void 0;
+  return (bucket, indicator) => {
+    const value = normalizeIndicator(bucket, indicator);
+    const host = hostOf(bucket, value);
+    const ip2 = bucket === "ip" ? ipValue(value) : host ? ipValue(host) : void 0;
+    for (const { e, rule } of rules) {
+      if (rule.kind === "ip") {
+        if (ip2 && ip2.bits === rule.bits && (ip2.n & rule.mask) === rule.base)
+          return e;
+      } else if (rule.kind === "domain") {
+        if (host && (host === rule.domain || rule.subdomains && host.endsWith(`.${rule.domain}`)))
+          return e;
+      } else if (value === rule.value || indicator === rule.value)
+        return e;
+    }
+    return void 0;
+  };
+}
+function withExclusions(cur, list) {
+  const match = exclusionMatcher(list);
+  const kept = [];
+  const suppressed = [...cur.suppressed];
+  let excluded = 0;
+  for (const i of cur.iocs) {
+    const e = match(i.ioc_type, i.indicator);
+    if (!e)
+      kept.push(i);
+    else {
+      excluded++;
+      const reason = "excluded";
+      suppressed.push({ indicator: i.indicator, misp_type: i.misp_type, reason, detail: `Matches "${e.value}"${e.note ? ` (${e.note})` : ""}` });
+    }
+  }
+  if (!excluded)
+    return { ...cur, excluded };
+  const byBucket = { ...cur.byBucket };
+  for (const k of Object.keys(byBucket))
+    byBucket[k] = 0;
+  for (const i of kept)
+    byBucket[i.ioc_type]++;
+  return { ...cur, iocs: kept, byBucket, suppressed, bySuppress: { ...cur.bySuppress, excluded: (cur.bySuppress.excluded ?? 0) + excluded }, excluded };
+}
+
 // shared/keys.ts
 var APP_NAME = "MISP Intel Bridge";
 var PRODUCER = `Cribl ${APP_NAME}`;
@@ -430,6 +648,10 @@ var K = {
   sources: "cfg/sources",
   profiles: "cfg/profiles",
   hunts: "cfg/hunts",
+  /** Indicators added to or removed from a feed's lookups by hand (see shared/edits.ts). */
+  edits: (pid) => `cfg/edits/${pid}`,
+  /** Values never published by any feed (see shared/exclusions.ts). */
+  exclusions: "cfg/exclusions",
   state: (pid) => `state/${pid}`,
   snapIndex: (pid) => `snap/${pid}/index`,
   snapChunk: (pid, n) => `snap/${pid}/${n}`,
@@ -522,12 +744,12 @@ async function call(path, init = {}) {
   }
   return res;
 }
-function kvPath(key) {
-  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
+function kvPath(key2) {
+  return `/kvstore/${key2.split("/").map(encodeURIComponent).join("/")}`;
 }
-async function kvGetJson(key, fallback) {
+async function kvGetJson(key2, fallback) {
   try {
-    const res = await call(kvPath(key));
+    const res = await call(kvPath(key2));
     const text = await res.text();
     if (!text)
       return fallback;
@@ -1957,7 +2179,7 @@ var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.i
 var FEED_MAX_ROWS = 5e4;
 var IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 var IPV6 = /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
-var DOMAIN = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
+var DOMAIN2 = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
 var EMAIL = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
 var HEX = /^[0-9a-f]+$/i;
 function detectType(v) {
@@ -1976,7 +2198,7 @@ function detectType(v) {
     return v.length === 32 ? "md5" : v.length === 40 ? "sha1" : v.length === 64 ? "sha256" : void 0;
   if (EMAIL.test(v))
     return "email-src";
-  if (DOMAIN.test(v))
+  if (DOMAIN2.test(v))
     return "domain";
   return void 0;
 }
@@ -2370,7 +2592,9 @@ async function onRequest(request) {
   const pages = Math.min(Math.max(1, Number(body.maxPages) || DEFAULT_PAGES), MAX_PAGES2);
   try {
     const attrs = await fetchAll(src, body.profile, { now, log: () => void 0, deadline: now + PREVIEW_BUDGET_MS }, { maxPages: pages, preview: true });
-    const cur = curate(attrs, { profile: body.profile, now, sourceName: src.name });
+    const edits = body.profile.id ? await kvGetJson(K.edits(body.profile.id), null).catch(() => null) : null;
+    const exclusions = await kvGetJson(K.exclusions, null).catch(() => null);
+    const cur = withExclusions(withEdits(curate(attrs, { profile: body.profile, now, sourceName: src.name }), edits, body.profile, now), exclusions);
     return json({
       fetched: cur.fetched,
       published: cur.iocs.length,

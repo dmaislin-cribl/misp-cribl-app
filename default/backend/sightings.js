@@ -31,6 +31,10 @@ var K = {
   sources: "cfg/sources",
   profiles: "cfg/profiles",
   hunts: "cfg/hunts",
+  /** Indicators added to or removed from a feed's lookups by hand (see shared/edits.ts). */
+  edits: (pid) => `cfg/edits/${pid}`,
+  /** Values never published by any feed (see shared/exclusions.ts). */
+  exclusions: "cfg/exclusions",
   state: (pid) => `state/${pid}`,
   snapIndex: (pid) => `snap/${pid}/index`,
   snapChunk: (pid, n) => `snap/${pid}/${n}`,
@@ -361,6 +365,12 @@ async function pushObjects(src, objects, log) {
   return totals;
 }
 
+// shared/edits.ts
+var MANUAL_UUID_PREFIX = "manual-";
+function isManualUuid(uuid) {
+  return uuid.startsWith(MANUAL_UUID_PREFIX);
+}
+
 // backend/sightings.ts
 var SIGHTINGS_BATCH = 25;
 var MISP_PACE_MS = 650;
@@ -371,7 +381,7 @@ var entry = (it) => `${it.uuid}@${day(it.timestamp ?? Date.now())}`;
 function validItems(raw) {
   if (!Array.isArray(raw))
     return [];
-  return raw.filter((x) => !!x && typeof x === "object" && typeof x.uuid === "string" && x.uuid.length > 0).map((x) => ({ uuid: x.uuid, timestamp: Number.isFinite(x.timestamp) ? x.timestamp : void 0, type: x.type === 1 || x.type === 2 ? x.type : 0 })).slice(0, SIGHTINGS_BATCH);
+  return raw.filter((x) => !!x && typeof x === "object" && typeof x.uuid === "string" && x.uuid.length > 0 && !isManualUuid(x.uuid)).map((x) => ({ uuid: x.uuid, timestamp: Number.isFinite(x.timestamp) ? x.timestamp : void 0, type: x.type === 1 || x.type === 2 ? x.type : 0 })).slice(0, SIGHTINGS_BATCH);
 }
 async function sendStix(src, items, label, errors) {
   if (src.kind === "taxii" && !src.taxii?.canWrite)

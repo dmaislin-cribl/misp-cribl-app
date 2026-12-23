@@ -8,9 +8,9 @@ var __export = (target, all) => {
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
-    for (let key of __getOwnPropNames(from))
-      if (!__hasOwnProp.call(to, key) && key !== except)
-        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    for (let key2 of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key2) && key2 !== except)
+        __defProp(to, key2, { get: () => from[key2], enumerable: !(desc = __getOwnPropDesc(from, key2)) || desc.enumerable });
   }
   return to;
 };
@@ -92,6 +92,10 @@ var K = {
   sources: "cfg/sources",
   profiles: "cfg/profiles",
   hunts: "cfg/hunts",
+  /** Indicators added to or removed from a feed's lookups by hand (see shared/edits.ts). */
+  edits: (pid) => `cfg/edits/${pid}`,
+  /** Values never published by any feed (see shared/exclusions.ts). */
+  exclusions: "cfg/exclusions",
   state: (pid) => `state/${pid}`,
   snapIndex: (pid) => `snap/${pid}/index`,
   snapChunk: (pid, n) => `snap/${pid}/${n}`,
@@ -209,12 +213,12 @@ async function sendJson(method, path, body, opts = {}) {
   const text = await res.text();
   return text ? JSON.parse(text) : void 0;
 }
-function kvPath(key) {
-  return `/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
+function kvPath(key2) {
+  return `/kvstore/${key2.split("/").map(encodeURIComponent).join("/")}`;
 }
-async function kvGetJson(key, fallback) {
+async function kvGetJson(key2, fallback) {
   try {
-    const res = await call(kvPath(key));
+    const res = await call(kvPath(key2));
     const text = await res.text();
     if (!text)
       return fallback;
@@ -225,12 +229,12 @@ async function kvGetJson(key, fallback) {
     throw err;
   }
 }
-async function kvPutJson(key, value) {
-  await call(kvPath(key), { method: "PUT", headers: { "content-type": "text/plain" }, body: JSON.stringify(value) });
+async function kvPutJson(key2, value) {
+  await call(kvPath(key2), { method: "PUT", headers: { "content-type": "text/plain" }, body: JSON.stringify(value) });
 }
-async function kvDelete(key) {
+async function kvDelete(key2) {
   try {
-    await call(kvPath(key), { method: "DELETE" });
+    await call(kvPath(key2), { method: "DELETE" });
   } catch (err) {
     if (err instanceof HttpError && err.status === 404)
       return;
@@ -274,28 +278,42 @@ async function kvBulkPutJson(entries) {
     }
   }
 }
-async function listLookupIds(group) {
+async function listLookups(group) {
   const r = await getJson(`/m/${encodeURIComponent(group)}/system/lookups`);
-  return new Set((r?.items ?? []).map((i) => i.id));
+  return new Map((r?.items ?? []).map((i) => [i.id, i]));
 }
-async function upsertLookup(group, file, csv, description, existing) {
+async function getLookup(group, file) {
+  const one = `/m/${encodeURIComponent(group)}/system/lookups/${encodeURIComponent(file)}`;
+  return getJson(one).then(
+    (r) => (r?.items ?? []).find((i) => i.id === file),
+    (err) => err instanceof HttpError && err.status === 404 ? void 0 : Promise.reject(err)
+  );
+}
+var DISK_INDICES = [{ fields: ["indicator"], caseSensitive: true }];
+async function upsertLookup(group, file, csv, description, existing, storage = "memory") {
   const base = `/m/${encodeURIComponent(group)}/system/lookups`;
   const up = await call(`${base}?filename=${encodeURIComponent(file)}`, { method: "PUT", headers: { "content-type": "text/csv" }, body: csv });
   const { filename } = await up.json();
-  const conf = { id: file, fileInfo: { filename }, description, tags: `misp,threat-intel,${LOOKUP_TAG}`, mode: "memory" };
+  const conf = { id: file, fileInfo: { filename }, description, tags: `misp,threat-intel,${LOOKUP_TAG}`, mode: storage, ...storage === "disk" ? { indices: DISK_INDICES } : {} };
   const one = `${base}/${encodeURIComponent(file)}`;
-  const exists = existing ? existing.has(file) : await getJson(one).then((r) => (r?.items ?? []).some((i) => i.id === file), (err) => err instanceof HttpError && err.status === 404 ? false : Promise.reject(err));
+  let prev = existing ? existing.get(file) : await getLookup(group, file);
+  let recreated = false;
+  if (prev && prev.mode === "disk" && storage === "memory") {
+    await call(one, { method: "DELETE" });
+    prev = void 0;
+    recreated = true;
+  }
   let res;
   try {
-    res = exists ? await sendJson("PATCH", one, conf, { idempotent: true }) : await sendJson("POST", base, conf);
+    res = prev ? await sendJson("PATCH", one, conf, { idempotent: true }) : await sendJson("POST", base, conf);
   } catch (err) {
     if (!(err instanceof HttpError && (err.status === 404 || err.status === 409)))
       throw err;
-    res = exists ? await sendJson("POST", base, conf) : await sendJson("PATCH", one, conf, { idempotent: true });
+    res = prev ? await sendJson("POST", base, conf) : await sendJson("PATCH", one, conf, { idempotent: true });
   }
-  existing?.add(file);
   const item = res?.items?.[0];
-  return { version: item?.version, size: item?.size };
+  existing?.set(file, item ?? { id: file, mode: storage });
+  return { version: item?.version, size: item?.size, pending: item?.pendingTask?.type, recreated };
 }
 function publishOk(kind, group, file, rows, version) {
   return { target: `${kind}:${group}`, kind, group, file, rows, ok: true, version, at: Date.now() };
@@ -628,7 +646,7 @@ function curate(attrs, opts) {
         drop(indicator, a.type, "low_score", `Score ${score} is below the minimum ${f.minScore}`);
         continue;
       }
-      const key = `${bucket}|${indicator}`;
+      const key2 = `${bucket}|${indicator}`;
       const ioc = {
         indicator,
         ioc_type: bucket,
@@ -647,8 +665,8 @@ function curate(attrs, opts) {
         misp_expires: expires ? new Date(expires).toISOString() : "",
         misp_source: opts.sourceName
       };
-      const prev = merged.get(key);
-      merged.set(key, prev ? mergeIoc(prev, ioc) : ioc);
+      const prev = merged.get(key2);
+      merged.set(key2, prev ? mergeIoc(prev, ioc) : ioc);
     }
   }
   const iocs = [...merged.values()].sort((a, b) => a.ioc_type.localeCompare(b.ioc_type) || b.misp_score - a.misp_score || a.indicator.localeCompare(b.indicator));
@@ -719,6 +737,224 @@ function restSearchBody(profile, page, limit, cutoffEpochSec) {
   if (cutoffEpochSec)
     body.publish_timestamp = cutoffEpochSec;
   return body;
+}
+
+// shared/edits.ts
+var MANUAL_UUID_PREFIX = "manual-";
+var MANUAL_SOURCE = "Manual entry (MISP Intel Bridge)";
+function normalizeIndicator(bucket, value) {
+  const v = value.trim();
+  return bucket === "domain" || bucket === "email" || bucket === "hash" || bucket === "ip" && v.includes(":") ? v.toLowerCase() : v;
+}
+var key = (bucket, indicator) => `${bucket}|${indicator}`;
+function hash32(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++)
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+function manualIoc(a) {
+  const at = new Date(a.at).toISOString();
+  return {
+    indicator: a.indicator,
+    ioc_type: a.bucket,
+    misp_type: "manual",
+    misp_category: "Manual entry",
+    misp_score: 100,
+    misp_tlp: "clear",
+    misp_tags: a.expiresAt ? "manual|test" : "manual",
+    misp_galaxies: "",
+    misp_event: a.note || "Added by hand",
+    misp_event_uuid: "",
+    misp_attr_uuid: `${MANUAL_UUID_PREFIX}${hash32(key(a.bucket, a.indicator))}`,
+    misp_org: a.by,
+    misp_first_seen: at,
+    misp_last_seen: at,
+    misp_expires: a.expiresAt ? new Date(a.expiresAt).toISOString() : "",
+    misp_source: MANUAL_SOURCE
+  };
+}
+function activeEdits(edits, profile, now) {
+  const types = new Set(profile.filters.buckets);
+  return {
+    add: (edits?.add ?? []).filter((a) => types.has(a.bucket) && !(a.expiresAt && a.expiresAt <= now)),
+    remove: edits?.remove ?? []
+  };
+}
+function applyEdits(iocs, edits, profile, now, drop) {
+  const live = activeEdits(edits, profile, now);
+  const removed = new Map(live.remove.map((r) => [key(r.bucket, r.indicator), r]));
+  const out = [];
+  let removedCount = 0;
+  for (const i of iocs) {
+    const r = removed.get(key(i.ioc_type, i.indicator));
+    if (r) {
+      removedCount++;
+      drop?.(i.indicator, i.misp_type, "manual", r.note ? `Removed by ${r.by}: ${r.note}` : `Removed by ${r.by}`);
+    } else
+      out.push(i);
+  }
+  const have = new Set(out.map((i) => key(i.ioc_type, i.indicator)));
+  let added = 0;
+  for (const a of live.add) {
+    const k = key(a.bucket, a.indicator);
+    if (removed.has(k) || have.has(k))
+      continue;
+    have.add(k);
+    out.push(manualIoc(a));
+    added++;
+  }
+  const byBucket = Object.fromEntries(BUCKETS.map((b) => [b, 0]));
+  for (const i of out)
+    byBucket[i.ioc_type]++;
+  return { iocs: out, added, removed: removedCount, byBucket };
+}
+function withEdits(cur, edits, profile, now) {
+  const suppressed = [...cur.suppressed];
+  const r = applyEdits(cur.iocs, edits, profile, now, (indicator, misp_type, reason, detail) => suppressed.push({ indicator, misp_type, reason, detail }));
+  const bySuppress = { ...cur.bySuppress };
+  if (r.removed)
+    bySuppress.manual = (bySuppress.manual ?? 0) + r.removed;
+  return { ...cur, iocs: r.iocs, byBucket: r.byBucket, suppressed, bySuppress, manualAdded: r.added, manualRemoved: r.removed };
+}
+
+// shared/exclusions.ts
+function ipv4(s) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m)
+    return void 0;
+  const p = m.slice(1).map(Number);
+  if (p.some((n) => n > 255))
+    return void 0;
+  return p.reduce((a, n) => a << 8n | BigInt(n), 0n);
+}
+function ipv6(s) {
+  let v = s.toLowerCase();
+  if (!v.includes(":") || !/^[0-9a-f:.]+$/.test(v))
+    return void 0;
+  const tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v);
+  if (tail) {
+    const n = ipv4(tail[1]);
+    if (n === void 0)
+      return void 0;
+    v = `${v.slice(0, -tail[1].length)}${(n >> 16n).toString(16)}:${(n & 0xffffn).toString(16)}`;
+  }
+  const halves = v.split("::");
+  if (halves.length > 2)
+    return void 0;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0 || halves.length === 1 && head.length !== 8)
+    return void 0;
+  const parts = [...head, ...Array(fill).fill("0"), ...rest];
+  if (parts.length !== 8 || parts.some((p) => !/^[0-9a-f]{1,4}$/.test(p)))
+    return void 0;
+  return parts.reduce((a, p) => a << 16n | BigInt(parseInt(p, 16)), 0n);
+}
+function ipValue(s) {
+  const four = ipv4(s);
+  if (four !== void 0)
+    return { n: four, bits: 32 };
+  const six = ipv6(s);
+  return six !== void 0 ? { n: six, bits: 128 } : void 0;
+}
+var DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
+function parseExclusion(raw) {
+  const v = raw.trim();
+  if (!v)
+    return { error: "Enter a value." };
+  if (/\s/.test(v))
+    return { error: "One value per entry, without spaces." };
+  const cidr = /^([^/]+)\/(\d{1,3})$/.exec(v);
+  if (cidr && !v.includes("://")) {
+    const ip3 = ipValue(cidr[1]);
+    const len = Number(cidr[2]);
+    if (!ip3)
+      return { error: `${cidr[1]} is not an IP address.` };
+    if (len > ip3.bits)
+      return { error: `A /${len} range is too long for ${ip3.bits === 32 ? "IPv4" : "IPv6"}.` };
+    if (len < (ip3.bits === 32 ? 8 : 16))
+      return { error: `A /${len} range is too broad to exclude; use /${ip3.bits === 32 ? 8 : 16} or narrower.` };
+    const mask = (1n << BigInt(ip3.bits)) - 1n ^ (1n << BigInt(ip3.bits - len)) - 1n;
+    return { kind: "cidr", value: v.toLowerCase(), rule: { kind: "ip", bits: ip3.bits, base: ip3.n & mask, mask } };
+  }
+  const ip2 = ipValue(v);
+  if (ip2)
+    return { kind: "ip", value: v.toLowerCase(), rule: { kind: "ip", bits: ip2.bits, base: ip2.n, mask: (1n << BigInt(ip2.bits)) - 1n } };
+  const lower = v.toLowerCase();
+  if (lower.startsWith("*.")) {
+    const d = lower.slice(2);
+    if (!DOMAIN.test(d))
+      return { error: `${d} is not a domain.` };
+    if (!d.includes(".") || d.split(".").length < 2)
+      return { error: "Too broad: name a registered domain, such as *.example.com." };
+    return { kind: "subdomains", value: lower, rule: { kind: "domain", domain: d, subdomains: true } };
+  }
+  if (DOMAIN.test(lower))
+    return { kind: "domain", value: lower, rule: { kind: "domain", domain: lower, subdomains: false } };
+  if (v.includes("*"))
+    return { error: "Wildcards are only supported as a leading *. on a domain." };
+  return { kind: "exact", value: /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : lower, rule: { kind: "exact", value: /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : lower } };
+}
+function hostOf(bucket, indicator) {
+  if (bucket === "domain")
+    return indicator.toLowerCase();
+  if (bucket === "email")
+    return indicator.split("@")[1]?.toLowerCase();
+  if (bucket === "url") {
+    const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(indicator);
+    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase() : void 0;
+  }
+  return void 0;
+}
+function exclusionMatcher(list) {
+  const rules = (list?.entries ?? []).flatMap((e) => {
+    const p = parseExclusion(e.value);
+    return "error" in p ? [] : [{ e, rule: p.rule }];
+  });
+  if (!rules.length)
+    return () => void 0;
+  return (bucket, indicator) => {
+    const value = normalizeIndicator(bucket, indicator);
+    const host = hostOf(bucket, value);
+    const ip2 = bucket === "ip" ? ipValue(value) : host ? ipValue(host) : void 0;
+    for (const { e, rule } of rules) {
+      if (rule.kind === "ip") {
+        if (ip2 && ip2.bits === rule.bits && (ip2.n & rule.mask) === rule.base)
+          return e;
+      } else if (rule.kind === "domain") {
+        if (host && (host === rule.domain || rule.subdomains && host.endsWith(`.${rule.domain}`)))
+          return e;
+      } else if (value === rule.value || indicator === rule.value)
+        return e;
+    }
+    return void 0;
+  };
+}
+function withExclusions(cur, list) {
+  const match = exclusionMatcher(list);
+  const kept = [];
+  const suppressed = [...cur.suppressed];
+  let excluded = 0;
+  for (const i of cur.iocs) {
+    const e = match(i.ioc_type, i.indicator);
+    if (!e)
+      kept.push(i);
+    else {
+      excluded++;
+      const reason = "excluded";
+      suppressed.push({ indicator: i.indicator, misp_type: i.misp_type, reason, detail: `Matches "${e.value}"${e.note ? ` (${e.note})` : ""}` });
+    }
+  }
+  if (!excluded)
+    return { ...cur, excluded };
+  const byBucket = { ...cur.byBucket };
+  for (const k of Object.keys(byBucket))
+    byBucket[k] = 0;
+  for (const i of kept)
+    byBucket[i.ioc_type]++;
+  return { ...cur, iocs: kept, byBucket, suppressed, bySuppress: { ...cur.bySuppress, excluded: (cur.bySuppress.excluded ?? 0) + excluded }, excluded };
 }
 
 // shared/deploy.ts
@@ -2314,7 +2550,7 @@ var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.i
 var FEED_MAX_ROWS = 5e4;
 var IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 var IPV6 = /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
-var DOMAIN = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
+var DOMAIN2 = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
 var EMAIL = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
 var HEX = /^[0-9a-f]+$/i;
 function detectType(v) {
@@ -2333,7 +2569,7 @@ function detectType(v) {
     return v.length === 32 ? "md5" : v.length === 40 ? "sha1" : v.length === 64 ? "sha256" : void 0;
   if (EMAIL.test(v))
     return "email-src";
-  if (DOMAIN.test(v))
+  if (DOMAIN2.test(v))
     return "domain";
   return void 0;
 }
@@ -2697,15 +2933,41 @@ async function autoCommitDeploy(group, kind, files, message) {
 
 // backend/publish.ts
 async function existingIn(group) {
-  return listLookupIds(group).catch(() => void 0);
+  return listLookups(group).catch(() => void 0);
 }
-async function publishLookup(kind, group, file, rows, desc, existing) {
+async function publishLookup(kind, group, file, rows, desc, existing, storage = "memory") {
   try {
-    const r = await upsertLookup(group, file, toCsv(rows), desc, existing);
-    return publishOk(kind, group, file, rows.length, r.version);
+    const r = await upsertLookup(group, file, toCsv(rows), desc, existing, storage);
+    const res = publishOk(kind, group, file, rows.length, r.version);
+    return { ...res, ...r.recreated ? { message: "Recreated as a memory lookup (a disk lookup cannot convert back)" } : {}, pending: r.pending };
   } catch (err) {
     return publishFail(kind, group, file, rows.length, errorMessage(err));
   }
+}
+var DISK_WAIT_MS = 2e4;
+async function settleDiskLookups(results, ctx) {
+  let waiting = results.filter((r) => r.ok && r.pending);
+  const until = Date.now() + DISK_WAIT_MS;
+  while (waiting.length && Date.now() < until) {
+    await sleep(1500);
+    const next = [];
+    for (const r of waiting) {
+      const item = await getLookup(SEARCH_GROUP, r.file).catch(() => void 0);
+      if (item?.pendingTask?.error)
+        Object.assign(r, { ok: false, message: `Search could not index this disk lookup: ${item.pendingTask.error}` });
+      else if (item?.pendingTask)
+        next.push(r);
+      else
+        r.version = item?.version ?? r.version;
+    }
+    waiting = next;
+  }
+  for (const r of waiting)
+    r.message = "Still indexing in Search; the lookup answers once indexing finishes.";
+  if (waiting.length)
+    ctx.log(`Search: ${waiting.length} disk lookup(s) still indexing`);
+  for (const r of results)
+    delete r.pending;
 }
 async function shareToTaxii(profile, iocs, ctx) {
   const share = profile.targets.taxii?.sourceId;
@@ -2729,10 +2991,15 @@ async function publishSearch(profile, iocs, desc, ctx) {
   const byB = groupByBucket(iocs);
   const out = [];
   const existing = await existingIn(SEARCH_GROUP);
+  const storage = profile.targets.searchStorage ?? "memory";
+  const res = [];
   for (const b of profile.filters.buckets)
-    out.push(await publishLookup("search", SEARCH_GROUP, lookupFile(profile.prefix, b), byB[b], desc, existing));
-  out.push(await publishLookup("search", SEARCH_GROUP, `${profile.prefix}_all.csv`, iocs, desc, existing));
-  ctx.log(`Search: ${out.filter((r) => r.ok).length}/${out.length} lookup(s) published`);
+    res.push(await publishLookup("search", SEARCH_GROUP, lookupFile(profile.prefix, b), byB[b], desc, existing, storage));
+  res.push(await publishLookup("search", SEARCH_GROUP, `${profile.prefix}_all.csv`, iocs, desc, existing, storage));
+  if (storage === "disk")
+    await settleDiskLookups(res, ctx);
+  out.push(...res);
+  ctx.log(`Search: ${out.filter((r) => r.ok).length}/${out.length} ${storage} lookup(s) published`);
   return out;
 }
 async function maybeAutoDeploy(profile, kind, group, files, deploys, ctx) {
@@ -2901,6 +3168,44 @@ async function releaseRunLock(pid, runId) {
     await kvDelete(K.lock(pid)).catch(() => void 0);
 }
 
+// backend/retention.ts
+var PRUNE_BATCH = 25;
+var RUN_PREFIX = "runs/";
+function orphanRunKeys(keys, keep) {
+  return keys.filter((k) => k.startsWith(RUN_PREFIX) && k !== K.runIndex && !keep.has(k.slice(RUN_PREFIX.length))).sort();
+}
+async function listKeys(prefix) {
+  const r = await sendJson("POST", "/kvstore/keys", { prefix }, { idempotent: true });
+  const o = r;
+  const raw = Array.isArray(r) ? r : o?.items ?? o?.keys ?? [];
+  return raw.map((x) => typeof x === "string" ? x : String(x?.key ?? "")).filter(Boolean);
+}
+async function dropFallenRuns(before, after, log) {
+  const kept = new Set(after.map((r) => r.id));
+  const fallen = before.map((r) => r.id).filter((id) => !kept.has(id));
+  for (const id of fallen)
+    await kvDelete(K.run(id)).catch((err) => log(`Could not remove the old run record ${id}: ${errorMessage(err)}`));
+}
+async function pruneRunRecords(stateIds, log, max = PRUNE_BATCH) {
+  try {
+    const [index, keys, states] = await Promise.all([
+      kvGetJson(K.runIndex, []),
+      listKeys(RUN_PREFIX),
+      Promise.all(stateIds.map((id) => kvGetJson(K.state(id), null).catch(() => null)))
+    ]);
+    const keep = /* @__PURE__ */ new Set([...index.map((r) => r.id), ...states.flatMap((s) => s?.lastRunId ? [s.lastRunId] : [])]);
+    const orphans = orphanRunKeys(keys, keep).slice(0, max);
+    for (const k of orphans)
+      await kvDelete(k);
+    if (orphans.length)
+      log(`retention: removed ${orphans.length} old run record(s)`);
+    return orphans.length;
+  } catch (err) {
+    log(`retention skipped: ${errorMessage(err)}`);
+    return 0;
+  }
+}
+
 // backend/engine.ts
 var PAGE_SIZE = 1e3;
 var MAX_PAGES = 200;
@@ -2983,7 +3288,12 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     const prevIndex = await kvGetJson(K.snapIndex(profile.id), null);
     say(`Run started (${trigger}) for "${profile.name}" from ${src.name}`);
     const attrs = await fetchAll(src, profile, { ...ctx, log: say });
-    const cur = curate(attrs, { profile, now: ctx.now, sourceName: src.name });
+    const [edits, exclusions] = await Promise.all([kvGetJson(K.edits(profile.id), null), kvGetJson(K.exclusions, null)]);
+    const cur = withExclusions(withEdits(curate(attrs, { profile, now: ctx.now, sourceName: src.name }), edits, profile, ctx.now), exclusions);
+    if (cur.manualAdded || cur.manualRemoved)
+      say(`Manual edits: +${cur.manualAdded} added by hand / -${cur.manualRemoved} removed by hand`);
+    if (cur.excluded)
+      say(`Absolute exclusion list: held back ${cur.excluded} indicator(s)`);
     Object.assign(run, {
       fetched: cur.fetched,
       published: cur.iocs.length,
@@ -3029,13 +3339,15 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
     state.snapshotChunks = snap ? snap.chunks : prevState?.snapshotChunks ?? 0;
     const pending = published ? await nextPending(run, profile, deploys, ctx.now) : null;
     const runIndex = await kvGetJson(K.runIndex, []);
-    const essentials = [...pending ? [{ key: K.pending, value: pending }] : [], { key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, runIndexEntry(run, runIndex)];
+    const nextIndex = runIndexEntry(run, runIndex);
+    const essentials = [...pending ? [{ key: K.pending, value: pending }] : [], { key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, nextIndex];
     try {
       await kvBulkPutJson([...essentials, ...snapshot]);
     } catch (err) {
       say(`Could not save the indicator snapshot (${errorMessage(err)}); the lookups are published.`);
       await kvBulkPutJson(essentials);
     }
+    await dropFallenRuns(runIndex, nextIndex.value, ctx.log);
     say(`Run finished: ${run.status}`);
     return run;
   } catch (err) {
@@ -3050,7 +3362,13 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       lastRunAt: ctx.now,
       lastStatus: "failed"
     };
-    await kvBulkPutJson([{ key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, runIndexEntry(run, runIndex)]).catch(() => void 0);
+    const nextIndex = runIndexEntry(run, runIndex);
+    const saved = await kvBulkPutJson([{ key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, nextIndex]).then(
+      () => true,
+      () => false
+    );
+    if (saved)
+      await dropFallenRuns(runIndex, nextIndex.value, ctx.log);
     return run;
   } finally {
     if (locked)
@@ -3096,6 +3414,8 @@ async function onRequest(request) {
       log(`profile ${p.id} failed before its run started: ${errorMessage(err)}`);
     }
   }
+  if (Date.now() < deadline)
+    await pruneRunRecords(profiles.map((p) => p.id), log);
   log(`tick ${body.scheduleId ?? "manual"}: ran ${results.length} profile(s) in ${Date.now() - started} ms`);
   return json({ runs: results.map((r) => ({ ...r, log: [] })), errors });
 }

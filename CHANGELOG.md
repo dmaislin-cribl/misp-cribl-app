@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.0
+- New **Lookups** page: add an IP, domain, URL, hash or email address to a feed's lookups for a quick test (with an expiry of 1 hour, 24 hours, 7 days or never), or remove one. Hand edits are applied after curation on every sync and every full refresh, so they are never lost when MISP or a feed sends new data. **Check in Search** confirms the value answers from the lookup. The Indicators drawer has **Remove from lookups**.
+- **Absolute exclusion list**: values no feed ever publishes, whatever MISP, TAXII or a feed sends, and even when added by hand. Accepts IPs, CIDR ranges, domains, `*.domain` (with subdomains) and exact values. For example, add 8.8.8.8 and it never lands in a threat lookup.
+- **Full refresh** (on the Lookups page and each feed) refetches the feed's whole window and republishes, keeping hand edits, expiries and exclusions.
+- **Disk-based Search lookups**: each feed can publish Search lookups in memory (default) or stored on disk, indexed on `indicator`. A disk lookup cannot convert back, so switching to memory recreates it.
+- **Open in Search** on every generated query (hunts, samples, Distribution), and **Ask Billy** prompts on Threat Pulse, Hunts, Indicators and Lookups. Each prompt carries a briefing on your feeds, lookup names, columns and how to join them.
+- Hunts: fields to match accept **nested paths** such as OCSF's `dst_endpoint.ip`, written with dots or brackets (`dst_endpoint['ip']`, `answers[0].rdata`). Previously a bracketed path was treated as a single field name and matched nothing. The default IP fields now include `src_endpoint.ip` and `dst_endpoint.ip`. The Pipeline Kit reads the same paths in Stream and Edge.
+- Hunts: the dataset picker lists **Dataset views** (Cribl Search 4.21.1 and later).
+- Fix: run records beyond the newest 60 were never deleted and could pile up in the app's storage. Each run now deletes the record it pushes out, and the scheduler removes old leftovers in batches of 25, so existing backlogs clear on their own.
+- An interactive seven-step introduction with an explorable sync diagram, three new tutorials (test a lookup, exclusion list, investigate with Billy), and a new **Under the covers** section in the documentation.
+
 ## 1.7.3
 - Fix: after **Remove demo data** or **Factory reset**, the result could say that Stream and Edge workers still had the lookups until you reviewed and deployed, even when nothing was waiting (for example, when the lookups had never been committed). The app now checks Stream and Edge before showing the result. The reminder and the **Review and deploy Stream/Edge deletions** button appear only for groups that still have deletions waiting, and the reminder names those groups.
 

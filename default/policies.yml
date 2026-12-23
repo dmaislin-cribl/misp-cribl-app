@@ -13,7 +13,8 @@ policies:
   # Lookups in any group: Search (default_search), Stream Worker Groups, Edge Fleets
   - object: '/m/*/system/lookups'
     actions: ['GET', 'PUT', 'POST']
-  # DELETE: Settings › Factory reset removes the app's own lookups (after an explicit confirmation).
+  # DELETE: Settings › Factory reset removes the app's own lookups (after an explicit confirmation), and a sync
+  # replaces the app's own Search lookup when its storage changes from disk back to memory (no in-place convert).
   - object: '/m/*/system/lookups/*'
     actions: ['GET', 'PATCH', 'DELETE']
 
@@ -33,6 +34,9 @@ policies:
   - object: '/m/default_search/search/datasets'
     actions: ['GET']
   - object: '/m/default_search/search/datasets/*'
+    actions: ['GET']
+  # Dataset views (Cribl Search 4.21.1+), listed next to datasets in the hunt picker (read only)
+  - object: '/m/default_search/search/dataset/views'
     actions: ['GET']
   - object: '/m/default_search/search/jobs'
     actions: ['GET', 'POST']
