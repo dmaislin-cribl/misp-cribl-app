@@ -254,6 +254,7 @@ Calls use the declared policies. If a call is not allowed, the page explains wha
 | GET, POST | `/api/v1/m/default_search/search/dashboards` | Create the feed's intel dashboard |
 | GET, PATCH, DELETE | `/api/v1/m/default_search/search/dashboards/{id}` | Replace it after a confirmation; delete it only in Remove demo data and Factory reset |
 | GET, POST | `/api/v1/products/lake/lakes/{lake}/datasets` | List Lake datasets, and create the history dataset after a confirmation (never updated or deleted) |
+| GET | `/api/v1/m/default_search/search/srr/exportToLake` | Search's permission check for exporting the daily history snapshot to Lake (no data is read) |
 | GET, POST | `/api/v1/m/default_search/notifications` | Alert on hunt hits |
 | GET, PATCH, DELETE | `/api/v1/m/default_search/notifications/{id}` | Update hunt alerts; delete them only in Remove demo data and Factory reset |
 | GET | `/api/v1/notification-targets` | List notification targets |

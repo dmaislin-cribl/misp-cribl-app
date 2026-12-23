@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.2
+- Lake history: the app now declares Search's export-to-Lake permission (`/m/default_search/search/srr/exportToLake`, GET). On 1.11.1 the daily snapshot could fail with "Not allowed to export data to lake dataset" when the app's backend ran it.
+- A refused export now says which permission is missing.
+
 ## 1.11.1
 - Lake history: the Threat Pulse card now shows how many indicators each daily snapshot exported (read from the export's own result; the Search job status does not carry it).
 - Health alerts on Threat Pulse also flag a Lake history snapshot that failed, or none for two days while the feed kept syncing.

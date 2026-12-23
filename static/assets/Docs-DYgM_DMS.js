@@ -1,4 +1,4 @@
-import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-CQ9qhzsV.js";import{r as c}from"./Bits-BlI6wv6U.js";import{F as l,S as u,U as d}from"./index-B0acDoNq.js";var f=e(t(),1),p=`# MISP Intel Bridge
+import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-CQ9qhzsV.js";import{r as c}from"./Bits-il72h2_c.js";import{F as l,S as u,U as d}from"./index-DdMlPDMG.js";var f=e(t(),1),p=`# MISP Intel Bridge
 
 MISP Intel Bridge turns MISP instances, TAXII collections, STIX bundles and well-known public threat feeds into curated, always-current lookups for every Cribl product you run. You can run several feeds side by side. It works with Search alone, Stream alone, or any mix of Search, Stream, Edge and Lake. Cribl Detect is optional.
 
@@ -214,7 +214,7 @@ dataset="misp_intel_history"
 | summarize first_day=min(snapshot_day), last_day=max(snapshot_day), days=dcount(snapshot_day), max_score=max(toint(misp_score)) by indicator, ioc_type, misp_feed_name
 \`\`\`
 
-- **Permissions:** exporting to Lake needs a Search Admin or Editor. A snapshot that fails says why on Threat Pulse, and the next sync tries again.
+- **Permissions:** Search checks the export-to-Lake permission (\`/m/default_search/search/srr/exportToLake\`) before it writes. The app declares it from 1.11.2; on 1.11.1 the export fails with "Not allowed to export data to lake dataset". A snapshot that fails says why on Threat Pulse, and the next sync tries again.
 - **Cost:** about one row per live indicator per day per feed. Lake storage counts against your plan; set the retention on the dataset in Cribl Lake.
 
 No Stream source, route or proxy is involved: Search reads the lookup and writes to Lake itself.
@@ -338,7 +338,7 @@ Every 15 minutes the scheduler runs each feed whose schedule is due, and at 02:2
 
 ## Security and permissions {#security}
 
-- The app calls only the Cribl API paths it declares (groups, lookups, pipelines and routes, version status, diff, commit and deploy, search jobs, saved searches, dashboards and notifications, and listing and creating Lake datasets), so it works with Strict mode on or off.
+- The app calls only the Cribl API paths it declares (groups, lookups, pipelines and routes, version status, diff, commit and deploy, search jobs, saved searches, dashboards and notifications, listing and creating Lake datasets, and Search's export-to-Lake check), so it works with Strict mode on or off.
 - Every write that replaces something (lookups, saved searches, sightings, deletes) asks for confirmation and names what will change.
 - Every change made through the app is recorded in the audit trail on the Activity page, under the signed-in Cribl user. Entries cannot be deleted one by one; clearing the trail leaves a record of who cleared it. The trail lives in the app's KV store, so for a tamper-proof record use Cribl's own audit logs.
 

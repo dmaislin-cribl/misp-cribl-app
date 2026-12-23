@@ -3701,6 +3701,11 @@ function exportedRows(rows) {
   const n = Math.max(...rows.map((r) => Number(r.totalEventsOut ?? r.eventsOut)).filter(Number.isFinite), -1);
   return n >= 0 ? n : void 0;
 }
+function exportFailure(message) {
+  if (/not allowed to export/i.test(message))
+    return `Search refused to write to Lake: the app's identity lacks the export-to-Lake permission (/m/default_search/search/srr/exportToLake). Check the app's Permissions tab, or ask an admin. Details: ${message}`;
+  return `Could not start the export: ${message}`;
+}
 
 // backend/history.ts
 async function startSnapshot(profile, now, log) {
@@ -3717,7 +3722,7 @@ async function startSnapshot(profile, now, log) {
       rec.jobId = await createSearchJob(cribl, query, "-1h", "now");
       log(`Lake history: exporting today's ${profile.prefix}_all snapshot to ${h.dataset}; result on the next scheduler tick`);
     } catch (err) {
-      Object.assign(rec, { status: "failed", error: `Could not start the export: ${errorMessage(err)}`, finishedAt: Date.now() });
+      Object.assign(rec, { status: "failed", error: exportFailure(errorMessage(err)), finishedAt: Date.now() });
       log(`Lake history not started: ${rec.error}`);
     }
     await kvPutJson(K.history(profile.id), rec);
@@ -3733,7 +3738,7 @@ async function finish2(rec, name, log) {
     await cribl.send("PATCH", jobsPath(`/${encodeURIComponent(rec.jobId)}/cancel`)).catch(() => void 0);
     Object.assign(rec, { status: "failed", error: "The export did not finish within 3 hours and was canceled. The next sync tries again.", finishedAt: Date.now() });
   } else if (st.status !== "completed") {
-    Object.assign(rec, { status: "failed", error: `The export ended as ${st.status}. Exporting to Lake needs a Search Admin or Editor; check that the dataset exists.`, finishedAt: Date.now() });
+    Object.assign(rec, { status: "failed", error: `The export ended as ${st.status}. Check that the dataset exists and that the app has the export-to-Lake permission.`, finishedAt: Date.now() });
   } else {
     rec.status = "done";
     rec.finishedAt = Date.now();

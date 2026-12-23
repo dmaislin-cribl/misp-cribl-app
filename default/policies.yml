@@ -62,6 +62,10 @@ policies:
   # Intel history in Lake: list Lake datasets, and create the history dataset after a confirmation. Never updated or deleted.
   - object: '/products/lake/lakes/*/datasets'
     actions: ['GET', 'POST']
+  # Search's export-to-Lake runtime permission: `| export to lake` checks this path (GET) before it writes the daily snapshot.
+  # Without it the export fails with "Not allowed to export data to lake dataset". Grants no access to other datasets.
+  - object: '/m/default_search/search/srr/exportToLake'
+    actions: ['GET']
   # The feed's Search dashboard (misp_intel_<prefix>): created, or replaced after a confirmation, from Hunts; removed by Factory reset.
   - object: '/m/default_search/search/dashboards'
     actions: ['GET', 'POST']
