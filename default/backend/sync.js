@@ -81,7 +81,9 @@ function isDue(p, st, now) {
     case "every4h":
       return now - last2 >= 4 * HOUR - TICK_SLACK;
     case "daily":
-      return (st?.lastScheduledAt ?? last2) < dailySlot(p.schedule.hourUtc, now);
+      if ((st?.lastScheduledAt ?? last2) >= dailySlot(p.schedule.hourUtc, now))
+        return false;
+      return st?.lastStatus !== "failed" || now - last2 >= HOUR - TICK_SLACK;
     default:
       return false;
   }
@@ -234,6 +236,12 @@ function dropPending(prev, group) {
   const groups = { ...prev?.groups ?? {} };
   delete groups[group];
   return { groups };
+}
+function dropDeployedLookups(prev, group) {
+  const g = prev?.groups?.[group];
+  if (!g?.config?.length)
+    return dropPending(prev, group);
+  return { groups: { ...prev?.groups ?? {}, [group]: { ...g, files: [] } } };
 }
 function needsCommit(s) {
   return s.appChanges.length > 0;
@@ -578,16 +586,50 @@ function mispTypesFor(buckets) {
     out.push("domain|ip");
   return out;
 }
+function normalizeIp(raw) {
+  let v = String(raw ?? "").trim();
+  if (/^\[.*\]$/.test(v))
+    v = v.slice(1, -1);
+  const m = /^(.+)\/(\d{1,3})$/.exec(v);
+  if (m) {
+    const full = m[1].includes(":") ? 128 : 32;
+    if (Number(m[2]) !== full)
+      return { ip: v.toLowerCase(), range: v };
+    v = m[1];
+  }
+  if (v.includes(":")) {
+    v = v.toLowerCase();
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v);
+    if (mapped)
+      v = mapped[1];
+  }
+  return { ip: v };
+}
+function isIpv6(raw) {
+  const v = String(raw ?? "").trim().replace(/^\[|\]$/g, "");
+  if (!v.includes(":") || !/^[0-9a-f:.]+$/i.test(v))
+    return false;
+  try {
+    return new URL(`http://[${v}]/`).hostname.length > 2;
+  } catch {
+    return false;
+  }
+}
+function normalizeDomain(raw) {
+  return String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+}
 function explode(type, value) {
   const v = String(value ?? "").trim();
   if (!v)
     return [];
+  const ipPair = (raw) => {
+    const n = normalizeIp(raw);
+    return { bucket: "ip", indicator: n.ip, ...n.range ? { issue: `CIDR range ${n.range}: lookups match exact values` } : {} };
+  };
   if (type === "domain|ip") {
     const [d, ip2] = v.split("|");
-    return [
-      ...d ? [{ bucket: "domain", indicator: d.toLowerCase() }] : [],
-      ...ip2 ? [{ bucket: "ip", indicator: ip2 }] : []
-    ];
+    const dom = d ? normalizeDomain(d) : "";
+    return [...dom ? [{ bucket: "domain", indicator: dom }] : [], ...ip2?.trim() ? [ipPair(ip2)] : []];
   }
   const bucket = TYPE_BUCKET[type];
   if (!bucket)
@@ -597,11 +639,16 @@ function explode(type, value) {
     ind = v.split("|")[0];
   else if (type.startsWith("filename|"))
     ind = v.split("|")[1] ?? "";
+  ind = ind.trim();
   if (!ind)
     return [];
-  if (bucket === "domain" || bucket === "email" || bucket === "hash")
+  if (bucket === "ip")
+    return [ipPair(ind)];
+  if (bucket === "domain")
+    ind = normalizeDomain(ind);
+  else if (bucket === "email" || bucket === "hash")
     ind = ind.toLowerCase();
-  return [{ bucket, indicator: ind }];
+  return ind ? [{ bucket, indicator: ind }] : [];
 }
 var WARNINGLIST_NAMES = {
   rfc: "RFC 1918 / RFC 5735 special-use ranges",
@@ -679,7 +726,7 @@ function domainOf(bucket, indicator) {
     return indicator;
   if (bucket === "url") {
     const m = /^[a-z]+:\/\/([^/:?#]+)/i.exec(indicator);
-    return m ? m[1].toLowerCase() : null;
+    return m ? m[1].toLowerCase().replace(/\.+$/, "") : null;
   }
   if (bucket === "email")
     return indicator.split("@")[1] ?? null;
@@ -815,7 +862,10 @@ function curate(attrs, opts) {
       drop(label, a.type, "tlp", `TLP:${tlp.toUpperCase()} is above the profile limit TLP:${f.maxTlp.toUpperCase()}`);
       continue;
     }
-    const serverWl = a.warnings?.[0]?.warninglist_name ?? a.warnings?.[0]?.name;
+    const serverWlFor = (indicator) => {
+      const w = (a.warnings ?? []).find((x) => !x.value || x.value.trim().toLowerCase().replace(/\.+$/, "") === indicator || normalizeIp(x.value).ip === indicator);
+      return w ? w.warninglist_name ?? w.name ?? "MISP warning list" : void 0;
+    };
     const ts = toEpochMs(a.timestamp) ?? now;
     const firstSeen = toEpochMs(a.first_seen) ?? ts;
     const lastSeen = toEpochMs(a.last_seen) ?? ts;
@@ -826,13 +876,17 @@ function curate(attrs, opts) {
       drop(pairs[0].indicator, a.type, "expired", `Valid until ${new Date(validUntil).toISOString().slice(0, 10)} (set by the source)`);
       continue;
     }
-    for (const { bucket, indicator } of pairs) {
+    for (const { bucket, indicator, issue } of pairs) {
       if (!f.buckets.includes(bucket)) {
         drop(indicator, a.type, "type", `${bucket} indicators are not selected in this profile`);
         continue;
       }
+      if (issue) {
+        drop(indicator, a.type, "pattern", issue);
+        continue;
+      }
       if (f.enforceWarninglist) {
-        const wl = serverWl ?? warninglistHit(bucket, indicator);
+        const wl = serverWlFor(indicator) ?? warninglistHit(bucket, indicator);
         if (wl) {
           drop(indicator, a.type, "warninglist", wl);
           continue;
@@ -958,7 +1012,11 @@ var MANUAL_UUID_PREFIX = "manual-";
 var MANUAL_SOURCE = "Manual entry (MISP Intel Bridge)";
 function normalizeIndicator(bucket, value) {
   const v = value.trim();
-  return bucket === "domain" || bucket === "email" || bucket === "hash" || bucket === "ip" && v.includes(":") ? v.toLowerCase() : v;
+  if (bucket === "ip")
+    return normalizeIp(v).ip;
+  if (bucket === "domain")
+    return normalizeDomain(v);
+  return bucket === "email" || bucket === "hash" ? v.toLowerCase() : v;
 }
 var key = (bucket, indicator) => `${bucket}|${indicator}`;
 function hash32(s) {
@@ -1074,6 +1132,8 @@ function ipValue(s) {
   if (four !== void 0)
     return { n: four, bits: 32 };
   const six = ipv6(s);
+  if (six !== void 0 && six >> 32n === 0xffffn)
+    return { n: six & 0xffffffffn, bits: 32 };
   return six !== void 0 ? { n: six, bits: 128 } : void 0;
 }
 var DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
@@ -1099,6 +1159,8 @@ function parseExclusion(raw) {
   const ip2 = ipValue(v);
   if (ip2)
     return { kind: "ip", value: v.toLowerCase(), rule: { kind: "ip", bits: ip2.bits, base: ip2.n, mask: (1n << BigInt(ip2.bits)) - 1n } };
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v))
+    return { error: `${v} is not an IP address.` };
   const lower = v.toLowerCase();
   if (lower.startsWith("*.")) {
     const d = lower.slice(2);
@@ -1116,12 +1178,12 @@ function parseExclusion(raw) {
 }
 function hostOf(bucket, indicator) {
   if (bucket === "domain")
-    return indicator.toLowerCase();
+    return indicator.toLowerCase().replace(/\.+$/, "");
   if (bucket === "email")
     return indicator.split("@")[1]?.toLowerCase();
   if (bucket === "url") {
     const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(indicator);
-    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase() : void 0;
+    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "") : void 0;
   }
   return void 0;
 }
@@ -1637,7 +1699,7 @@ function stixToAttributes(objects, now) {
       continue;
     const ref = str(s.sighting_of_ref);
     const at = str(s.last_seen) ?? str(s.modified);
-    if (ref && at && (!sightedAt.has(ref) || at > sightedAt.get(ref)))
+    if (ref && at && (!sightedAt.has(ref) || stixTime(at) > stixTime(sightedAt.get(ref))))
       sightedAt.set(ref, at);
   }
   const attrs = [];
@@ -1661,7 +1723,7 @@ function stixToAttributes(objects, now) {
       meta,
       tags: [...new Set(tags)].map((name) => ({ name })),
       confidence,
-      lastSeen: seen && (!modified || seen > modified) ? seen : modified,
+      lastSeen: seen && (!modified || stixTime(seen) > stixTime(modified)) ? seen : modified,
       event: {
         uuid: c?.id ?? o.id,
         info: str(c?.name) ?? str(o.name) ?? str(o.description)?.slice(0, 160) ?? `STIX ${o.type}`,
@@ -1767,7 +1829,7 @@ function objectsFromJson(data) {
   const d = data;
   if (Array.isArray(d.objects))
     return d.objects;
-  if (typeof d.type === "string" && "id" in d)
+  if (typeof d.type === "string" && d.type !== "bundle" && "id" in d)
     return [d];
   return [];
 }
@@ -1826,6 +1888,13 @@ function esc(v) {
   return v.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 var HASH_BY_LEN = { 32: "MD5", 40: "'SHA-1'", 64: "'SHA-256'", 128: "'SHA-512'" };
+var HASH_BY_TYPE = { md5: "MD5", sha1: "'SHA-1'", sha256: "'SHA-256'", sha512: "'SHA-512'", "sha3-256": "'SHA3-256'", "sha3-512": "'SHA3-512'", ssdeep: "SSDEEP", tlsh: "TLSH" };
+function hashName(indicator, mispType) {
+  const t = mispType?.toLowerCase().replace(/^filename\|/, "");
+  if (t && /^(md5|sha|ssdeep|tlsh|imphash|impfuzzy|pehash|authentihash|vhash|cdhash|telfhash)/.test(t))
+    return HASH_BY_TYPE[t];
+  return HASH_BY_LEN[indicator.length];
+}
 function iocPattern(ioc) {
   const v = esc(ioc.indicator);
   switch (ioc.ioc_type) {
@@ -1838,7 +1907,7 @@ function iocPattern(ioc) {
     case "email":
       return `[email-addr:value = '${v}']`;
     case "hash": {
-      const h = HASH_BY_LEN[ioc.indicator.length];
+      const h = hashName(ioc.indicator, ioc.misp_type);
       return h ? `[file:hashes.${h} = '${v}']` : void 0;
     }
   }
@@ -2282,7 +2351,9 @@ async function searchAttributes(src, body, now) {
   const r = data?.response;
   if (Array.isArray(r))
     return r;
-  return r?.Attribute ?? [];
+  if (r && typeof r === "object")
+    return Array.isArray(r.Attribute) ? r.Attribute : [];
+  throw new Error("MISP answered restSearch without a response list; lookups were left unchanged. Check the URL and the API key.");
 }
 async function addSighting(src, attrUuid, source, timestampSec, type = 0) {
   if (src.kind === "demo")
@@ -2632,7 +2703,8 @@ async function fetchStixObjects(src, opts) {
       const cr = /items\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(r.headers.get("content-range") ?? "");
       const total = cr && cr[3] !== "*" ? Number(cr[3]) : void 0;
       start += got.length;
-      if (!got.length || got.length < limit || total !== void 0 && start >= total || r.status !== 206)
+      const done = !got.length || r.status !== 206 || (total !== void 0 ? start >= total : got.length < limit);
+      if (done)
         return { objects, pages: pages + 1, complete: true };
       await pause(400);
     }
@@ -2712,7 +2784,6 @@ var FEED_BY_ID = Object.fromEntries(FEED_PRESETS.map((f) => [f.id, f]));
 var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.id);
 var FEED_MAX_ROWS = 5e4;
 var IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
-var IPV6 = /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
 var DOMAIN2 = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
 var EMAIL = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
 var HEX = /^[0-9a-f]+$/i;
@@ -2726,7 +2797,7 @@ function detectType(v) {
     return IPV4.test(ipPort[1]) ? "ip-dst|port" : void 0;
   if (IPV4.test(v))
     return v.startsWith("0.") ? void 0 : "ip-dst";
-  if (v.includes(":") && IPV6.test(v))
+  if (isIpv6(v))
     return "ip-dst";
   if (HEX.test(v))
     return v.length === 32 ? "md5" : v.length === 40 ? "sha1" : v.length === 64 ? "sha256" : void 0;
@@ -2864,7 +2935,7 @@ function parseThreatfox(data) {
     const type = r.ioc_type ? TF_TYPE[r.ioc_type] : void 0;
     if (!type || !r.ioc)
       continue;
-    const value = type === "ip-dst|port" ? r.ioc.replace(":", "|") : type === "url" ? r.ioc : r.ioc.toLowerCase();
+    const value = type === "ip-dst|port" ? r.ioc.replace(/^\[?(.*?)\]?:(\d{1,5})$/, "$1|$2") : type === "url" ? r.ioc : r.ioc.toLowerCase();
     out.push({
       type,
       value,
@@ -3092,11 +3163,12 @@ async function publishLookup(kind, group, file, rows, desc, existing, storage = 
   }
 }
 var DISK_WAIT_MS = 2e4;
+var DISK_POLL_MS = 5e3;
 async function settleDiskLookups(results, ctx) {
   let waiting = results.filter((r) => r.ok && r.pending);
   const until = Date.now() + DISK_WAIT_MS;
   while (waiting.length && Date.now() < until) {
-    await sleep(1500);
+    await sleep(DISK_POLL_MS);
     const next = [];
     for (const r of waiting) {
       const item = await getLookup2(SEARCH_GROUP, r.file).catch(() => void 0);
@@ -3142,6 +3214,13 @@ async function publishSearch(t, iocs, desc, ctx) {
     res.push(await publishLookup("search", t.group, file, byB[bucket], desc, existing, t.storage));
   if (t.allFile)
     res.push(await publishLookup("search", t.group, t.allFile, iocs, desc, existing, t.storage));
+  const prefix = t.allFile?.replace(/_all\.csv$/, "");
+  if (prefix)
+    for (const bucket of BUCKETS) {
+      const file = lookupFile(prefix, bucket);
+      if (!t.perBucket.some((x) => x.bucket === bucket) && existing?.has(file) && (existing.get(file)?.size ?? 0) > toCsv([]).length + 2)
+        res.push(await publishLookup("search", t.group, file, [], `${desc} \xB7 type no longer published`, existing, t.storage));
+    }
   if (t.storage === "disk")
     await settleDiskLookups(res, ctx);
   ctx.log(`Search: ${res.filter((r) => r.ok).length}/${res.length} ${t.storage} lookup(s) published`);
@@ -3189,7 +3268,7 @@ async function publishTargets(profile, iocs, ctx, deploys) {
     const existing = await existingIn(t.group);
     for (const { bucket, file } of t.perBucket)
       results.push(await publishLookup(t.kind, t.group, file, scoped[bucket], desc, existing));
-    for (const bucket of profile.filters.buckets) {
+    for (const bucket of BUCKETS) {
       const file = lookupFile(profile.prefix, bucket);
       if (!t.perBucket.some((x) => x.bucket === bucket) && existing?.has(file) && (existing.get(file)?.size ?? 0) > toCsv([]).length + 2)
         results.push(await publishLookup(t.kind, t.group, file, [], `${desc} \xB7 type not published to this group`, existing));
@@ -3422,9 +3501,10 @@ function safePrefix(prefix) {
 }
 var MAX_INLINE_INDICATORS = 500;
 var HISTORY_JOIN_MAX = 5e4;
-function historyLet(dataset) {
+function historyLet(dataset, feed) {
   return [
     `let misp_known = dataset=${kqlString(dataset)}`,
+    ...feed ? [`  | where misp_feed == ${kqlString(feed)}`] : [],
     "  | extend _misp_day=_time - _time % 86400",
     "  | summarize first_known=min(_misp_day), last_known=max(_misp_day), misp_score=max(toint(misp_score)), ioc_type=max(ioc_type), misp_event=max(misp_event), misp_tlp=max(misp_tlp), misp_tags=max(misp_tags), misp_attr_uuid=max(misp_attr_uuid) by indicator",
     "  | order by misp_score desc",
@@ -3434,16 +3514,24 @@ function historyLet(dataset) {
 function allFields(fields) {
   return [...new Set(BUCKETS.flatMap((b) => fields[b] ?? []))];
 }
-var DETAIL_LIMIT = 1e3;
-function huntBody(o, raw) {
-  const f = allFields(o.fields);
-  const cands = f.length ? f.map((x) => `tostring(${kqlField(x)})`).join(", ") : "tostring(host)";
-  const lines = [
-    `| extend _misp_cands=pack_array(${cands})`,
+function candidateLines(exprs) {
+  const n = exprs.map((_, i) => `_misp_c${i + 1}`);
+  if (n.length < 2)
+    return [`| extend _misp_cands=pack_array(${exprs.join(", ")})`, "| mv-expand indicator=_misp_cands", "| extend indicator=tostring(indicator)", "| where isnotempty(indicator)"];
+  const packed = n.map((c, i) => i ? `iff(${n.slice(0, i).map((p) => `${c} == ${p}`).join(" or ")}, "", ${c})` : c);
+  return [
+    `| extend ${n.map((c, i) => `${c}=${exprs[i]}`).join(", ")}`,
+    `| extend _misp_cands=pack_array(${packed.join(", ")})`,
+    `| project-away ${n.join(", ")}`,
     "| mv-expand indicator=_misp_cands",
     "| extend indicator=tostring(indicator)",
     "| where isnotempty(indicator)"
   ];
+}
+var DETAIL_LIMIT = 1e3;
+function huntBody(o, raw) {
+  const f = allFields(o.fields);
+  const lines = candidateLines(f.length ? f.map((x) => `tostring(${kqlField(x)})`) : ["tostring(host)"]);
   if (o.onlyIndicators?.length)
     lines.push(`| where indicator in (${o.onlyIndicators.slice(0, MAX_INLINE_INDICATORS).map(kqlString).join(", ")})`);
   const pit = o.history ? ", misp_known_then, first_known, last_known" : "";
@@ -3462,7 +3550,7 @@ function huntBody(o, raw) {
 }
 function huntKql(o) {
   const q = liveHuntKql(o);
-  return o.history ? `${historyLet(o.history)}
+  return o.history ? `${historyLet(o.history, o.historyFeed)}
 ${q}` : q;
 }
 function liveHuntKql(o) {
@@ -3578,12 +3666,14 @@ async function sendStix(src, items, label, errors) {
   }
   return sent;
 }
-async function sendMisp(src, items, label, errors) {
+async function sendMisp(src, items, label, errors, checkpoint) {
   const sent = [];
   for (const it of items) {
     try {
       await addSighting(src, it.uuid, label, Math.floor((it.timestamp ?? Date.now()) / 1e3), it.type ?? 0);
       sent.push(it);
+      if (sent.length % 5 === 0)
+        await checkpoint(sent).catch(() => void 0);
     } catch (err) {
       errors.push(`${it.uuid}: ${errorMessage(err)}`);
       if (errors.length > MAX_ERRORS)
@@ -3608,13 +3698,19 @@ async function recordSightings(src, rawItems, label = PRODUCER) {
   const errors = [];
   let sent = [];
   const stix = src.kind === "taxii" || src.kind === "demo-taxii";
+  const save = async (done) => {
+    const latest = await kvGetJson(K.sightings(src.id), []);
+    const mine = done.map(entry);
+    const have = new Set(mine);
+    await kvPutJson(K.sightings(src.id), fitList([...mine, ...latest.filter((e) => !have.has(e))].slice(0, LEDGER_MAX)));
+  };
   try {
-    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors);
+    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors, save);
   } catch (err) {
     errors.push(errorMessage(err));
   }
   if (sent.length)
-    await kvPutJson(K.sightings(src.id), fitList([...sent.map(entry), ...ledger].slice(0, LEDGER_MAX)));
+    await save(sent);
   return { sent: sent.length, skipped: items.length - fresh.length, requested: items.length, errors, demo: src.kind === "demo" || src.kind === "demo-taxii", stix };
 }
 
@@ -3623,6 +3719,16 @@ async function startRetroHunt(profile, fresh, runId, now, log) {
   const r = retroSettings(profile);
   if (!r || !fresh.length)
     return;
+  const prev = await kvGetJson(K.retro(profile.id), null).catch(() => null);
+  if (prev?.status === "running" && prev.jobId) {
+    const sources = await loadConfig().then((c) => c.sources).catch(() => []);
+    await finish(prev, profile, sources, log).catch(() => void 0);
+    const still = await kvGetJson(K.retro(profile.id), null).catch(() => null);
+    if (still?.status === "running" && still.jobId) {
+      await cribl.send("PATCH", jobsPath(`/${encodeURIComponent(still.jobId)}/cancel`)).catch(() => void 0);
+      log("Retro-hunt: the previous one was still running and was canceled; this one covers the indicators just added");
+    }
+  }
   const q = retroQuery(profile, r, fresh);
   const rec = { profileId: profile.id, runId, status: "running", startedAt: now, days: r.days, datasets: r.datasets, indicators: q.indicators, leftOut: q.leftOut, query: q.query, hits: [] };
   try {
@@ -3715,7 +3821,13 @@ async function startSnapshot(profile, now, log) {
   if (!h)
     return;
   try {
-    const prev = await kvGetJson(K.history(profile.id), null);
+    let prev = await kvGetJson(K.history(profile.id), null);
+    if (prev?.status === "running" && prev.jobId) {
+      await finish2(prev, profile.name, log).catch(() => void 0);
+      prev = await kvGetJson(K.history(profile.id), null);
+      if (prev?.status === "running")
+        return;
+    }
     if (!snapshotDue(prev, now))
       return;
     const query = snapshotQuery(profile, h.dataset, now);
@@ -3814,7 +3926,7 @@ async function nextPending(run, profile, deploys, now) {
     pending = mergePending(pending, t.group, t.kind, [t.file], skipped ? `Sync: ${profile.name} (automatic deploy skipped: ${skipped})` : `Sync: ${profile.name}`, now);
   }
   for (const g of deploys.deployed)
-    pending = dropPending(pending, g);
+    pending = dropDeployedLookups(pending, g);
   return pending;
 }
 function runIndexEntry(run, index) {
@@ -3831,7 +3943,7 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
   let published = false;
   let locked = false;
   try {
-    const holder = await acquireRunLock(profile.id, runId, ctx.deadline + 6e4);
+    const holder = await acquireRunLock(profile.id, runId, ctx.deadline + 18e4);
     if (holder) {
       run.status = "skipped";
       run.message = `Another run of this feed is in progress (${holder}); this one was skipped.`;
@@ -3903,7 +4015,8 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       await kvBulkPutJson([...essentials, ...snapshot]);
     } catch (err) {
       say(`Could not save the indicator snapshot (${errorMessage(err)}); the lookups are published.`);
-      await kvBulkPutJson(essentials);
+      const keep = { ...state, snapshotChunks: prevState?.snapshotChunks ?? 0 };
+      await kvBulkPutJson(essentials.map((e) => e.key === K.state(profile.id) ? { ...e, value: keep } : e));
     }
     await dropFallenRuns(runIndex, nextIndex.value, ctx.log);
     if (run.added && prevIndex && run.status !== "failed")
@@ -3922,7 +4035,9 @@ async function runProfile(profile, src, trigger, ctx, force = false) {
       ...prevState ?? { profileId: profile.id, count: 0, byBucket: emptyBuckets2(), snapshotChunks: 0, published: [] },
       lastRunId: runId,
       lastRunAt: ctx.now,
-      lastStatus: "failed"
+      lastStatus: "failed",
+      // A scheduled daily run that fails stays due (retried hourly); 0 keeps a first-ever failure due too.
+      ...trigger === "schedule" ? { lastScheduledAt: prevState?.lastScheduledAt ?? 0 } : {}
     };
     const nextIndex = runIndexEntry(run, runIndex);
     const saved = await kvBulkPutJson([{ key: K.state(profile.id), value: state }, { key: K.run(runId), value: boundRun(run) }, nextIndex]).then(
@@ -3944,7 +4059,8 @@ var STREAM_FIRST_WINDOW_SEC = 3600;
 var STREAM_MAX_WINDOW_SEC = 86400;
 var STREAM_MIN_WINDOW_SEC = 60;
 var STREAM_GIVE_UP_MS = 36e5;
-var STREAM_HITS_LIMIT = 25;
+var STREAM_HITS_LIMIT = 200;
+var STREAM_SIGHTINGS_PER_CHECK = 25;
 function canTakeSightings(src) {
   return !!src && !["feeds", "stix-url", "demo-stix"].includes(src.kind) && !(src.kind === "taxii" && !src.taxii?.canWrite);
 }
@@ -3954,7 +4070,7 @@ function streamSightingsSettings(p) {
 }
 function nextWindow(prev, nowMs) {
   const to = Math.floor(nowMs / 1e3) - STREAM_LAG_SEC;
-  const start = !prev ? to - STREAM_FIRST_WINDOW_SEC : prev.status === "done" ? prev.to : prev.from;
+  const start = !prev ? to - STREAM_FIRST_WINDOW_SEC : prev.status === "done" && !prev.more ? prev.to : prev.from;
   const from = Math.max(start, to - STREAM_MAX_WINDOW_SEC);
   return to - from >= STREAM_MIN_WINDOW_SEC ? { from, to } : void 0;
 }
@@ -3999,14 +4115,31 @@ async function finish3(rec, profile, src, log) {
     Object.assign(rec, { status: "failed", error: `The search ended as ${st.status}. The next tick retries the same window.`, finishedAt: Date.now() });
   } else {
     rec.hits = toStreamHits(parseResults(await cribl.getText(resultsPath(rec.jobId, STREAM_HITS_LIMIT))).rows);
-    if (rec.hits.length) {
-      const out = await recordSightings(src, rec.hits.map((h) => ({ uuid: h.misp_attr_uuid, timestamp: h.last_hit })), `${PRODUCER} Stream hits`);
-      rec.sightings = { sent: out.sent, skipped: out.skipped, errors: out.errors.slice(0, 5) };
-      rec.lastFound = { at: Date.now(), from: rec.from, to: rec.to, hits: rec.hits, sightings: rec.sightings };
-      log(`Stream hits for ${profile.name}: ${rec.hits.length} attribute(s) seen; sightings to ${src.name}: ${out.sent} sent, ${out.skipped} already reported${out.errors.length ? `, ${out.errors.length} error(s)` : ""}`);
-    }
     rec.status = "done";
     rec.finishedAt = Date.now();
+    if (rec.hits.length) {
+      const total = { sent: 0, skipped: 0, errors: [] };
+      for (let i = 0; i < rec.hits.length; i += SIGHTINGS_BATCH) {
+        if (total.sent >= STREAM_SIGHTINGS_PER_CHECK) {
+          rec.more = true;
+          break;
+        }
+        const out = await recordSightings(src, rec.hits.slice(i, i + SIGHTINGS_BATCH).map((h) => ({ uuid: h.misp_attr_uuid, timestamp: h.last_hit })), `${PRODUCER} Stream hits`);
+        total.sent += out.sent;
+        total.skipped += out.skipped;
+        total.errors.push(...out.errors);
+        if (out.errors.length && !out.sent)
+          break;
+      }
+      rec.sightings = { sent: total.sent, skipped: total.skipped, errors: total.errors.slice(0, 5) };
+      rec.lastFound = { at: Date.now(), from: rec.from, to: rec.to, hits: rec.hits, sightings: rec.sightings };
+      if (total.errors.length && !total.sent && total.skipped < rec.hits.length) {
+        Object.assign(rec, { status: "failed", error: `No sightings could be sent to ${src.name}: ${total.errors[0]}. The next tick retries the same window.` });
+      }
+      log(`Stream hits for ${profile.name}: ${rec.hits.length} attribute(s) seen; sightings to ${src.name}: ${total.sent} sent, ${total.skipped} already reported${total.errors.length ? `, ${total.errors.length} error(s)` : ""}${rec.more ? "; the rest on the next tick" : ""}`);
+      rec.hits = rec.hits.slice(0, 50);
+      rec.lastFound.hits = rec.lastFound.hits.slice(0, 50);
+    }
   }
   await kvPutJson(K.streamHits(profile.id), rec);
   return true;
@@ -4041,6 +4174,7 @@ async function collectStreamHits(profiles, sources, now, log) {
 
 // backend/sync.ts
 var RUN_BUDGET_MS = 78e4;
+var MIN_START_MS = 18e4;
 async function onRequest(request) {
   const started = Date.now();
   const deadline = started + RUN_BUDGET_MS;
@@ -4060,17 +4194,29 @@ async function onRequest(request) {
   const reconcile = body.scheduleId === "nightly-reconcile";
   const results = [];
   const errors = [];
+  const due = [];
   for (const p of profiles) {
-    if (Date.now() > deadline)
-      break;
     if (!p.enabled || p.schedule.mode === "manual")
       continue;
     const src = sources.find((s) => s.id === p.sourceId);
     if (!src)
       continue;
     try {
-      if (!reconcile && !isDue(p, await kvGetJson(K.state(p.id), null), now))
-        continue;
+      const st = await kvGetJson(K.state(p.id), null);
+      if (reconcile || isDue(p, st, now))
+        due.push({ p, src, last: st?.lastRunAt ?? 0 });
+    } catch (err) {
+      errors.push(`${p.name}: ${errorMessage(err)}`);
+      log(`profile ${p.id} failed before its run started: ${errorMessage(err)}`);
+    }
+  }
+  due.sort((a, b) => a.last - b.last);
+  for (const { p, src } of due) {
+    if (deadline - Date.now() < MIN_START_MS) {
+      log(`${p.name}: left for the next tick (less than ${MIN_START_MS / 6e4} minutes of this tick's budget left)`);
+      continue;
+    }
+    try {
       results.push(await runProfile(p, src, "schedule", { now, log, deadline }, reconcile));
     } catch (err) {
       errors.push(`${p.name}: ${errorMessage(err)}`);

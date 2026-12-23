@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.12.1
+Fixes from a full review of the backend, shared logic and UI.
+
+**Indicators and matching**
+- CIDR ranges (`10.0.0.0/8`) are held back as "Pattern or range a lookup cannot express" instead of being published as a value no event equals. Host CIDRs (`/32`, `/128`), bracketed and upper-case IPv6, and IPv4-mapped IPv6 (`::ffff:1.2.3.4`) are normalized to the value events carry. Domains lose a trailing dot.
+- A MISP warning list hit on one half of a composite (`domain|ip`) suppresses only that half.
+- Compressed IPv6 (`fe80::1`) is recognized in feeds, manual edits and exclusions.
+- ThreatFox `[ipv6]:port` indicators are split correctly.
+- Hunt hits and the dashboard's "Matched events" count an event once when several fields hold the same indicator.
+- STIX export names hashes by their MISP type, so an imphash is no longer exported as an MD5. STIX sighting times with different precision are compared as times.
+
+**Scheduling and sync**
+- A daily feed that fails retries an hour later instead of on every tick.
+- The scheduler starts the feeds that waited longest first and leaves a feed for the next tick when too little time remains, instead of being cut off mid-run.
+- TAXII 2.0 paging stops at the server's total.
+- Stream and Edge clear the lookups of types a feed no longer publishes; Search clears unselected type lookups too.
+- A group whose lookups were deployed but whose Pipeline Kit config is still waiting stays listed under Distribution.
+- A new retro-hunt or Lake snapshot first collects or cancels the one still running.
+- Stream hits: a busy window is re-read until every hit is sent (25 per check).
+- Sightings are saved as they are sent, so a timeout no longer resends them.
+- A failed snapshot write keeps the previous snapshot count; the run lease covers the full run.
+- A MISP server that answers restSearch without a list now fails the run with a clear message.
+
+**Health and UI**
+- Threat Pulse flags a feed that has never synced successfully.
+- Replacing a saved API key or password asks for confirmation first.
+- Settings: duplicating a feed gives the copy a free prefix, and resuming a paused feed is refused while another feed uses its prefix.
+- Links between pages keep the selected feed; switching feeds resets the page's filters and paging.
+- The app no longer saves feeds, sources or hunts before they have loaded, which could overwrite them with an empty list after a slow load.
+- Deleting a hunt, refreshing Activity and checking Pipeline Kit coverage report failures instead of failing silently. Lookups' undo and delete buttons are disabled while busy.
+- The Expires column shows how long remains. Activity's live-indicator total and trend use each feed's latest count.
+- Internal links in the in-app guide open inside the app; anchor links scroll without reloading.
+- Hunts: a saved single-indicator hunt keeps its indicator (it reopened as a sweep of every indicator). **New hunt** starts from the defaults instead of copying the open hunt, a double-click saves once, and the schedule dialog reads "nightly 03:35 UTC over the last 24 hours".
+- Guided setup: a new feed reuses the built-in demo connection instead of adding a second one, and is numbered ("Detection feed 2") when its name is taken. The lookup prefix can be cleared and retyped; it is fixed up when you leave the field, and Next waits for a valid one.
+- STIX Lab's sample publishes indicators again (every sample indicator came from a year-old demo event and was held back as past its lifetime).
+- Removing an exclusion is confirmed with **Delete**, not **Save**.
+- Wide tables, the setup stepper and Distribution's file lists stay inside their cards on narrower windows instead of scrolling the whole page sideways.
+- Guide anchor links work when copied or opened in a new tab, and Ctrl/Cmd-click opens guide links in a new tab.
+- The exclusion list rejects dotted quads that are not IPv4 addresses (`300.1.1.1`), and STIX Lab counts a bundle with no objects as empty.
+
+
 ## 1.12.0
 - **Stream hits as sightings** (opt-in per feed, Guided setup › Distribute): events the Pipeline Kit tags in Stream or Edge, once they land in a dataset Cribl Search can read (a Cribl Lake dataset, for example), are reported back to MISP or a writable TAXII collection. Every 15-minute scheduler tick searches the time since its last check, keeps only attributes still in the feed, and sends up to 25, each at most once a day through the same ledger as hunt sightings. Hits reach MISP within about 20 minutes.
 - Threat Pulse shows the last check and the latest Stream hits found, with the query one click away in Search.

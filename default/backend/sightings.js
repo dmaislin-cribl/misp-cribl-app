@@ -462,12 +462,14 @@ async function sendStix(src, items, label, errors) {
   }
   return sent;
 }
-async function sendMisp(src, items, label, errors) {
+async function sendMisp(src, items, label, errors, checkpoint) {
   const sent = [];
   for (const it of items) {
     try {
       await addSighting(src, it.uuid, label, Math.floor((it.timestamp ?? Date.now()) / 1e3), it.type ?? 0);
       sent.push(it);
+      if (sent.length % 5 === 0)
+        await checkpoint(sent).catch(() => void 0);
     } catch (err) {
       errors.push(`${it.uuid}: ${errorMessage(err)}`);
       if (errors.length > MAX_ERRORS)
@@ -492,13 +494,19 @@ async function recordSightings(src, rawItems, label = PRODUCER) {
   const errors = [];
   let sent = [];
   const stix = src.kind === "taxii" || src.kind === "demo-taxii";
+  const save = async (done) => {
+    const latest = await kvGetJson(K.sightings(src.id), []);
+    const mine = done.map(entry);
+    const have = new Set(mine);
+    await kvPutJson(K.sightings(src.id), fitList([...mine, ...latest.filter((e) => !have.has(e))].slice(0, LEDGER_MAX)));
+  };
   try {
-    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors);
+    sent = stix ? await sendStix(src, fresh, label, errors) : await sendMisp(src, fresh, label, errors, save);
   } catch (err) {
     errors.push(errorMessage(err));
   }
   if (sent.length)
-    await kvPutJson(K.sightings(src.id), fitList([...sent.map(entry), ...ledger].slice(0, LEDGER_MAX)));
+    await save(sent);
   return { sent: sent.length, skipped: items.length - fresh.length, requested: items.length, errors, demo: src.kind === "demo" || src.kind === "demo-taxii", stix };
 }
 async function onRequest(request) {

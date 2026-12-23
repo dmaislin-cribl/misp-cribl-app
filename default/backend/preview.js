@@ -86,16 +86,50 @@ function mispTypesFor(buckets) {
     out.push("domain|ip");
   return out;
 }
+function normalizeIp(raw) {
+  let v = String(raw ?? "").trim();
+  if (/^\[.*\]$/.test(v))
+    v = v.slice(1, -1);
+  const m = /^(.+)\/(\d{1,3})$/.exec(v);
+  if (m) {
+    const full = m[1].includes(":") ? 128 : 32;
+    if (Number(m[2]) !== full)
+      return { ip: v.toLowerCase(), range: v };
+    v = m[1];
+  }
+  if (v.includes(":")) {
+    v = v.toLowerCase();
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v);
+    if (mapped)
+      v = mapped[1];
+  }
+  return { ip: v };
+}
+function isIpv6(raw) {
+  const v = String(raw ?? "").trim().replace(/^\[|\]$/g, "");
+  if (!v.includes(":") || !/^[0-9a-f:.]+$/i.test(v))
+    return false;
+  try {
+    return new URL(`http://[${v}]/`).hostname.length > 2;
+  } catch {
+    return false;
+  }
+}
+function normalizeDomain(raw) {
+  return String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+}
 function explode(type, value) {
   const v = String(value ?? "").trim();
   if (!v)
     return [];
+  const ipPair = (raw) => {
+    const n = normalizeIp(raw);
+    return { bucket: "ip", indicator: n.ip, ...n.range ? { issue: `CIDR range ${n.range}: lookups match exact values` } : {} };
+  };
   if (type === "domain|ip") {
     const [d, ip2] = v.split("|");
-    return [
-      ...d ? [{ bucket: "domain", indicator: d.toLowerCase() }] : [],
-      ...ip2 ? [{ bucket: "ip", indicator: ip2 }] : []
-    ];
+    const dom = d ? normalizeDomain(d) : "";
+    return [...dom ? [{ bucket: "domain", indicator: dom }] : [], ...ip2?.trim() ? [ipPair(ip2)] : []];
   }
   const bucket = TYPE_BUCKET[type];
   if (!bucket)
@@ -105,11 +139,16 @@ function explode(type, value) {
     ind = v.split("|")[0];
   else if (type.startsWith("filename|"))
     ind = v.split("|")[1] ?? "";
+  ind = ind.trim();
   if (!ind)
     return [];
-  if (bucket === "domain" || bucket === "email" || bucket === "hash")
+  if (bucket === "ip")
+    return [ipPair(ind)];
+  if (bucket === "domain")
+    ind = normalizeDomain(ind);
+  else if (bucket === "email" || bucket === "hash")
     ind = ind.toLowerCase();
-  return [{ bucket, indicator: ind }];
+  return ind ? [{ bucket, indicator: ind }] : [];
 }
 var WARNINGLIST_NAMES = {
   rfc: "RFC 1918 / RFC 5735 special-use ranges",
@@ -187,7 +226,7 @@ function domainOf(bucket, indicator) {
     return indicator;
   if (bucket === "url") {
     const m = /^[a-z]+:\/\/([^/:?#]+)/i.exec(indicator);
-    return m ? m[1].toLowerCase() : null;
+    return m ? m[1].toLowerCase().replace(/\.+$/, "") : null;
   }
   if (bucket === "email")
     return indicator.split("@")[1] ?? null;
@@ -323,7 +362,10 @@ function curate(attrs, opts) {
       drop(label, a.type, "tlp", `TLP:${tlp.toUpperCase()} is above the profile limit TLP:${f.maxTlp.toUpperCase()}`);
       continue;
     }
-    const serverWl = a.warnings?.[0]?.warninglist_name ?? a.warnings?.[0]?.name;
+    const serverWlFor = (indicator) => {
+      const w = (a.warnings ?? []).find((x) => !x.value || x.value.trim().toLowerCase().replace(/\.+$/, "") === indicator || normalizeIp(x.value).ip === indicator);
+      return w ? w.warninglist_name ?? w.name ?? "MISP warning list" : void 0;
+    };
     const ts = toEpochMs(a.timestamp) ?? now;
     const firstSeen = toEpochMs(a.first_seen) ?? ts;
     const lastSeen = toEpochMs(a.last_seen) ?? ts;
@@ -334,13 +376,17 @@ function curate(attrs, opts) {
       drop(pairs[0].indicator, a.type, "expired", `Valid until ${new Date(validUntil).toISOString().slice(0, 10)} (set by the source)`);
       continue;
     }
-    for (const { bucket, indicator } of pairs) {
+    for (const { bucket, indicator, issue } of pairs) {
       if (!f.buckets.includes(bucket)) {
         drop(indicator, a.type, "type", `${bucket} indicators are not selected in this profile`);
         continue;
       }
+      if (issue) {
+        drop(indicator, a.type, "pattern", issue);
+        continue;
+      }
       if (f.enforceWarninglist) {
-        const wl = serverWl ?? warninglistHit(bucket, indicator);
+        const wl = serverWlFor(indicator) ?? warninglistHit(bucket, indicator);
         if (wl) {
           drop(indicator, a.type, "warninglist", wl);
           continue;
@@ -446,7 +492,11 @@ var MANUAL_UUID_PREFIX = "manual-";
 var MANUAL_SOURCE = "Manual entry (MISP Intel Bridge)";
 function normalizeIndicator(bucket, value) {
   const v = value.trim();
-  return bucket === "domain" || bucket === "email" || bucket === "hash" || bucket === "ip" && v.includes(":") ? v.toLowerCase() : v;
+  if (bucket === "ip")
+    return normalizeIp(v).ip;
+  if (bucket === "domain")
+    return normalizeDomain(v);
+  return bucket === "email" || bucket === "hash" ? v.toLowerCase() : v;
 }
 var key = (bucket, indicator) => `${bucket}|${indicator}`;
 function hash32(s) {
@@ -559,6 +609,8 @@ function ipValue(s) {
   if (four !== void 0)
     return { n: four, bits: 32 };
   const six = ipv6(s);
+  if (six !== void 0 && six >> 32n === 0xffffn)
+    return { n: six & 0xffffffffn, bits: 32 };
   return six !== void 0 ? { n: six, bits: 128 } : void 0;
 }
 var DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
@@ -584,6 +636,8 @@ function parseExclusion(raw) {
   const ip2 = ipValue(v);
   if (ip2)
     return { kind: "ip", value: v.toLowerCase(), rule: { kind: "ip", bits: ip2.bits, base: ip2.n, mask: (1n << BigInt(ip2.bits)) - 1n } };
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v))
+    return { error: `${v} is not an IP address.` };
   const lower = v.toLowerCase();
   if (lower.startsWith("*.")) {
     const d = lower.slice(2);
@@ -601,12 +655,12 @@ function parseExclusion(raw) {
 }
 function hostOf(bucket, indicator) {
   if (bucket === "domain")
-    return indicator.toLowerCase();
+    return indicator.toLowerCase().replace(/\.+$/, "");
   if (bucket === "email")
     return indicator.split("@")[1]?.toLowerCase();
   if (bucket === "url") {
     const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(indicator);
-    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase() : void 0;
+    return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "") : void 0;
   }
   return void 0;
 }
@@ -1277,7 +1331,7 @@ function stixToAttributes(objects, now) {
       continue;
     const ref = str(s.sighting_of_ref);
     const at = str(s.last_seen) ?? str(s.modified);
-    if (ref && at && (!sightedAt.has(ref) || at > sightedAt.get(ref)))
+    if (ref && at && (!sightedAt.has(ref) || stixTime(at) > stixTime(sightedAt.get(ref))))
       sightedAt.set(ref, at);
   }
   const attrs = [];
@@ -1301,7 +1355,7 @@ function stixToAttributes(objects, now) {
       meta,
       tags: [...new Set(tags)].map((name) => ({ name })),
       confidence,
-      lastSeen: seen && (!modified || seen > modified) ? seen : modified,
+      lastSeen: seen && (!modified || stixTime(seen) > stixTime(modified)) ? seen : modified,
       event: {
         uuid: c?.id ?? o.id,
         info: str(c?.name) ?? str(o.name) ?? str(o.description)?.slice(0, 160) ?? `STIX ${o.type}`,
@@ -1407,7 +1461,7 @@ function objectsFromJson(data) {
   const d = data;
   if (Array.isArray(d.objects))
     return d.objects;
-  if (typeof d.type === "string" && "id" in d)
+  if (typeof d.type === "string" && d.type !== "bundle" && "id" in d)
     return [d];
   return [];
 }
@@ -1825,7 +1879,9 @@ async function searchAttributes(src, body, now) {
   const r = data?.response;
   if (Array.isArray(r))
     return r;
-  return r?.Attribute ?? [];
+  if (r && typeof r === "object")
+    return Array.isArray(r.Attribute) ? r.Attribute : [];
+  throw new Error("MISP answered restSearch without a response list; lookups were left unchanged. Check the URL and the API key.");
 }
 
 // shared/demoTaxii.ts
@@ -2170,7 +2226,8 @@ async function fetchStixObjects(src, opts) {
       const cr = /items\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(r.headers.get("content-range") ?? "");
       const total = cr && cr[3] !== "*" ? Number(cr[3]) : void 0;
       start += got.length;
-      if (!got.length || got.length < limit || total !== void 0 && start >= total || r.status !== 206)
+      const done = !got.length || r.status !== 206 || (total !== void 0 ? start >= total : got.length < limit);
+      if (done)
         return { objects, pages: pages + 1, complete: true };
       await pause(400);
     }
@@ -2227,7 +2284,6 @@ var FEED_BY_ID = Object.fromEntries(FEED_PRESETS.map((f) => [f.id, f]));
 var RECOMMENDED_FEEDS = FEED_PRESETS.filter((f) => f.recommended).map((f) => f.id);
 var FEED_MAX_ROWS = 5e4;
 var IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
-var IPV6 = /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
 var DOMAIN2 = /^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i;
 var EMAIL = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
 var HEX = /^[0-9a-f]+$/i;
@@ -2241,7 +2297,7 @@ function detectType(v) {
     return IPV4.test(ipPort[1]) ? "ip-dst|port" : void 0;
   if (IPV4.test(v))
     return v.startsWith("0.") ? void 0 : "ip-dst";
-  if (v.includes(":") && IPV6.test(v))
+  if (isIpv6(v))
     return "ip-dst";
   if (HEX.test(v))
     return v.length === 32 ? "md5" : v.length === 40 ? "sha1" : v.length === 64 ? "sha256" : void 0;
@@ -2379,7 +2435,7 @@ function parseThreatfox(data) {
     const type = r.ioc_type ? TF_TYPE[r.ioc_type] : void 0;
     if (!type || !r.ioc)
       continue;
-    const value = type === "ip-dst|port" ? r.ioc.replace(":", "|") : type === "url" ? r.ioc : r.ioc.toLowerCase();
+    const value = type === "ip-dst|port" ? r.ioc.replace(/^\[?(.*?)\]?:(\d{1,5})$/, "$1|$2") : type === "url" ? r.ioc : r.ioc.toLowerCase();
     out.push({
       type,
       value,
@@ -2637,8 +2693,10 @@ var SAMPLE_ROWS = 200;
 var SAMPLE_SUPPRESSED = 300;
 async function onRequest(request) {
   const body = await request.json().catch(() => ({}));
-  if (!body.profile)
-    return json({ error: "profile is required" }, 400);
+  if (!body.profile || typeof body.profile !== "object" || !body.profile.filters || !Array.isArray(body.profile.filters.buckets))
+    return json({ error: "A profile with filters is required" }, 400);
+  if (body.profile.id !== void 0 && (typeof body.profile.id !== "string" || !/^[\w-]{1,128}$/.test(body.profile.id)))
+    return json({ error: "Invalid profile id" }, 400);
   const { sources } = await loadConfig();
   const src = body.source ?? sources.find((s) => s.id === (body.sourceId ?? body.profile.sourceId));
   if (!src)

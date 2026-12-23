@@ -146,8 +146,8 @@ function migrateProfile(p) {
     for (const [g, lim] of Object.entries(t.groupLimits)) {
       if (!nodes.has(g))
         continue;
-      const buckets = lim.buckets?.filter((b) => out.filters.buckets.includes(b));
-      const next = { ...buckets?.length && buckets.length < out.filters.buckets.length ? { buckets } : {}, ...lim.maxRows && lim.maxRows > 0 ? { maxRows: Math.round(lim.maxRows) } : {} };
+      const buckets = lim.buckets ? [...new Set(lim.buckets)].filter((b) => out.filters.buckets.includes(b)) : void 0;
+      const next = { ...buckets && buckets.length < new Set(out.filters.buckets).size ? { buckets } : {}, ...lim.maxRows && lim.maxRows > 0 ? { maxRows: Math.round(lim.maxRows) } : {} };
       if (Object.keys(next).length)
         limits[g] = next;
     }
