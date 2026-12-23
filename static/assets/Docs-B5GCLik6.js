@@ -1,4 +1,4 @@
-import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-CQ9qhzsV.js";import{r as c}from"./Bits-DxN-eTtv.js";import{G as l,L as u,w as d}from"./index-dcaew9Oq.js";var f=e(t(),1),p=`# MISP Intel Bridge
+import{r as e}from"./rolldown-runtime-BLXQ4ufn.js";import{d as t,o as n,s as r,t as i}from"./vendor-react-CocOqLSv.js";import{A as a,B as o,x as s}from"./vendor-capra-CQ9qhzsV.js";import{r as c}from"./Bits-tMILjTl0.js";import{G as l,L as u,w as d}from"./index-BG81MiPT.js";var f=e(t(),1),p=`# MISP Intel Bridge
 
 MISP Intel Bridge turns MISP instances, TAXII collections, STIX bundles and well-known public threat feeds into curated, always-current lookups for every Cribl product you run. You can run several feeds side by side. It works with Search alone, Stream alone, or any mix of Search, Stream, Edge and Lake. Cribl Detect is optional.
 
@@ -49,7 +49,7 @@ A **Public threat feeds** connection reads well-known open feeds directly, so yo
 - **No admin entry needed.** The feed hosts ship in the app's External API Access list, each limited to its feed path. Only the feeds you tick are contacted.
 - **abuse.ch Auth-Key.** URLhaus, ThreatFox and MalwareBazaar need a free key from auth.abuse.ch. Save it once in the connection; it is stored encrypted and the platform adds it only to requests to the three abuse.ch API hosts. Without a key those feeds are skipped.
 - **CIRCL OSINT** is a MISP feed: the app reads its manifest and the newest events changed inside the profile's time window, or the newest overall when it has none (40 per run by default), with their galaxies, ATT&CK and IDS flags. Many are older reports, so per-type lifetimes hold back stale network indicators.
-- **Limits.** Each feed is capped at 50,000 indicators per run. A feed that cannot be read fails the run and the previous lookups stay, so a feed outage never withdraws its indicators. Untick a feed that keeps failing. Requests are paced under the platform's 100 per minute.
+- **Limits.** Each feed is capped at 50,000 indicators per run. A feed that cannot be read, or that answers with an empty response or a web page (a maintenance or captive-portal page) instead of its list, fails the run and the previous lookups stay, so a feed outage never withdraws its indicators. Untick a feed that keeps failing. Requests are paced under the platform's 100 per minute.
 - Sightings cannot be sent back to public feeds; report real hits to the feed's maintainer.
 
 ## Moving from demo to live, and starting over {#starting-over}
@@ -88,7 +88,7 @@ Under the feed's Stream and Edge targets, **Limits per group** sets, for each Wo
 
 ## How it works {#how-it-works}
 
-1. **Fetch.** A backend function calls MISP \`POST /attributes/restSearch\` page by page with one fixed \`publish_timestamp\` cutoff, asking MISP to apply warning lists and return decay scores. TAXII collections are paged the same way, STIX bundles and public feeds are downloaded, and everything is converted to the same attribute shape.
+1. **Fetch.** A backend function calls MISP \`POST /attributes/restSearch\` page by page with one fixed \`publish_timestamp\` window that ends when the run started (so an event published while the pages are read cannot shift later pages), asking MISP to apply warning lists and return decay scores. TAXII collections are paged the same way, STIX bundles and public feeds are downloaded, and everything is converted to the same attribute shape.
 2. **Curate.** Unpublished events, non-detection attributes, warning list matches, low-confidence values, anything above the TLP ceiling and anything past its lifetime are held back, each with a reason you can see in the preview.
 3. **Apply your changes.** Indicators you added or removed by hand on the Lookups page are applied next (added ones until they expire), then the [absolute exclusion list](#exclusions), which wins over everything: a value on it is never published by any feed.
 4. **Reconcile.** The full managed set is rebuilt each run. Indicators that expired or were withdrawn at the source disappear from every lookup. If any page or feed fails, nothing is replaced.
@@ -129,12 +129,12 @@ For every component, key and safety rule, see [Under the covers](#under-the-cove
 
 The [Lookups](/lookups) page changes what a feed publishes, beyond what its source sends. Changes are stored in the app and applied by every sync, so a refresh from MISP never undoes them.
 
-- **Quick test.** Enter an IP, domain, URL, hash or email address, pick an expiry (1 hour for a quick test, 24 hours, 7 days or never) and select Add and publish. The feed syncs, and the app then checks Search with a read-only query to show whether the value is in \`{{prefix}}_all\`. Open the check in Search, hunt for the value, or ask Billy about it. Added values carry \`misp_source\` "Manual entry (MISP Intel Bridge)" and are never sent back to MISP as sightings.
+- **Quick test.** Enter an IP, domain, URL, hash or email address, pick an expiry (1 hour for a quick test, 24 hours, 7 days or never) and select Add and publish. The feed syncs, and the app then checks Search with a read-only query to show whether the value is in \`{{prefix}}_all\`. Open the check in Search, hunt for the value, or ask Billy about it. Added values carry \`misp_source\` "Manual entry (MISP Intel Bridge)" and are never sent back to MISP as sightings. A CIDR range cannot be added by hand, since a lookup matches exact values; to keep a range out of the lookups, add it to the [exclusion list](#exclusions).
 - **Remove.** Hold an indicator back even though the source still sends it (a false positive, your own infrastructure). Activity lists it as "Removed by hand in the app". You can also start from an indicator's details on the Indicators page.
 - **Undo.** Every hand edit is listed with who made it, when, and when it expires. Undoing one asks you to confirm, then the feed syncs.
 - **Full refresh.** Fetches everything again from the source, applies your hand edits and the exclusion list, and replaces every lookup even if nothing changed. Changes you make in MISP (an attribute no longer flagged for detection, a new tag, a deleted event) appear at the next sync or full refresh.
 
-Every change is confirmed first, naming the indicator and the lookups that will be replaced, and recorded in the audit trail.
+Every change is confirmed first, naming the indicator and the lookups that will be replaced, and recorded in the audit trail. If someone changed the feed's hand edits or the exclusion list since the page loaded (in another tab, or another user), your change is not saved over theirs: the page reloads the current list and asks you to check again. Adding a value that is already listed says so instead.
 
 ## Absolute exclusion list {#exclusions}
 
@@ -163,7 +163,11 @@ A memory lookup converts to disk in place. A disk lookup cannot convert back, so
 
 Every lookup is a CSV keyed on \`indicator\`, tagged \`misp-intel-schema-v1\`. The full contract (columns, values, matching rules and how versions change) is in \`docs/LOOKUP_SCHEMA.md\` and on the [Detect](/detect) page. Columns: \`indicator\`, \`ioc_type\` (ip, domain, url, hash, email), \`misp_type\`, \`misp_category\`, \`misp_score\` (0–100), \`misp_tlp\`, \`misp_tags\`, \`misp_galaxies\`, \`misp_event\`, \`misp_event_uuid\`, \`misp_attr_uuid\`, \`misp_org\`, \`misp_first_seen\`, \`misp_last_seen\`, \`misp_expires\` and \`misp_source\`. Multi-valued fields are separated by \`|\`.
 
-Composite MISP types are split: \`ip-dst|port\` becomes the IP, \`domain|ip\` becomes both, \`filename|sha256\` becomes the hash. Domains, emails and hashes are lower-cased.
+Composite MISP types are split: \`ip-dst|port\` becomes the IP, \`domain|ip\` becomes both, \`filename|sha256\` becomes the hash. A warning list match on one half of a composite holds back only that half.
+
+Values are written the way events carry them: domains, emails, hashes and IPv6 are lower-cased, domains lose a trailing dot, IPv6 loses its brackets, IPv4-mapped IPv6 (\`::ffff:1.2.3.4\`) becomes the IPv4 address, and a host CIDR (\`/32\`, \`/128\`) becomes the address. Other CIDR ranges are held back with the reason *Pattern or range a lookup cannot express*, since no event field equals a range; use the exclusion list for ranges you want kept out.
+
+Text columns (\`misp_category\`, \`misp_tags\`, \`misp_galaxies\`, \`misp_event\`, \`misp_org\`, \`misp_source\`) that start like a spreadsheet formula (\`=\`, \`+\`, \`-\`, \`@\`) are written with a leading \`'\`, so a downloaded lookup cannot run a formula. Indicators and ids are never changed.
 
 ## Confidence score {#scoring}
 
@@ -177,7 +181,7 @@ When several feeds report the same indicator, Threat Pulse › All feeds lists t
 
 Threat Pulse warns, at the top of the page, when:
 
-- a scheduled feed has not synced successfully for more than two intervals and 30 minutes (red after four intervals);
+- a scheduled feed has not synced successfully for more than two intervals and 30 minutes (red after four intervals), or has never synced successfully that long after it was created;
 - the last sync withdrew at least half of what was live, and at least 50 indicators. That is expected after tightening the rules, and worth a look otherwise;
 - a Search lookup failed to publish, or was still indexing when the run finished.
 - a Lake history snapshot failed, or none has run for more than two days although the feed kept syncing (see [Intel history in Lake](#lake-history)).
@@ -186,7 +190,7 @@ Each alert links to Activity, where the run log has the details.
 
 ## Scheduling {#scheduling}
 
-The app ships two platform schedules: a 15-minute tick that runs each enabled profile when its own schedule (hourly, every 4 hours, daily) is due, and a nightly reconcile at 02:20 UTC that rebuilds every scheduled profile. Hunts run as Cribl Search saved searches, so they keep running without the app open.
+The app ships two platform schedules: a 15-minute tick that runs each enabled profile when its own schedule (hourly, every 4 hours, daily) is due, and a nightly reconcile at 02:20 UTC that rebuilds every scheduled profile. Each tick starts the feeds that have waited longest first, and leaves a feed for the next tick when less than three minutes of its budget remain, rather than cutting it off mid-run. A daily feed whose sync failed is retried an hour later until it succeeds that day. Hunts run as Cribl Search saved searches, so they keep running without the app open.
 
 ## Hunting in Cribl Search {#hunting}
 
@@ -195,7 +199,7 @@ Hunts expand every candidate field into one \`indicator\` column and join it wit
 \`\`\`sample:huntSample search
 \`\`\`
 
-Scheduled hunts are created as Cribl Search saved searches with an optional notification (\`hits > 0\`), so they keep running without the app open. Retro-hunts use the same query over a longer window, including Lake datasets.
+Scheduled hunts are created as Cribl Search saved searches with an optional notification (\`hits > 0\`), so they keep running without the app open. They run hourly (at :07), every 4 hours or nightly at 03:35 UTC, over the look-back you pick; the confirmation spells it out, for example "nightly 03:35 UTC over the last 24 hours". Retro-hunts use the same query over a longer window, including Lake datasets.
 
 ### Automatic retro-hunt {#retro-hunt}
 
@@ -239,7 +243,7 @@ Fields can be nested, as in OCSF data, where the destination IP is \`dst_endpoin
 
 ### Dataset views
 
-Cribl Search Dataset views (Search 4.21.1 and later) are listed next to datasets in the hunt picker. Search does not allow a view and a dataset in the same dataset filter, so the app searches each additional view in its own part of the query and joins the parts with \`union\`. A view keeps its own time range, has no \`_raw\` field, and \`union\` keeps the first 50,000 events of each part, which the summary shape stays well under.
+Cribl Search Dataset views (Search 4.21.1 and later) are listed next to datasets in the hunt picker. Search does not allow a view and a dataset in the same dataset filter, so the app searches each additional view in its own part of the query and joins the parts with \`union\`. A view keeps its own time range, has no \`_raw\` field, and \`union\` keeps the first 50,000 events of each part. Hunts summarize inside each part, so they stay well under that. The [dashboard](#dashboard) charts matched events, so there each view after the first counts up to 50,000 matched events, and the dashboard notes it. An event is counted once even when several of its fields hold the same indicator.
 
 ### Open in Search
 
@@ -278,7 +282,7 @@ Besides MISP's own API, the app reads STIX 2.0 and 2.1 from TAXII 2.1 and 2.0 co
 
 - **Stream hits as sightings** (Guided setup › Distribute, opt-in): the [Pipeline Kit](#pipeline-kit) tags matching events with \`misp_hit\` and \`misp_matches\`, which names the MISP attribute that matched. Send those events to a dataset Search can read (the hit route to a Cribl Lake destination, for example) and pick it here. Every 15-minute scheduler tick searches the time since its last check (minus five minutes for late writes), keeps only attributes still in this feed, and reports up to 25 to the source as sightings, each at most once a day. A failed check is retried from the same start; after a pause it catches up at most 24 hours. Threat Pulse shows the last check and the latest hits found. Public feeds and STIX bundles are read-only, so the setting is off for them.
 - Hunt matches from a writable TAXII collection can be sent back as STIX 2.1 sighting objects, created by the identity "Cribl MISP Intel Bridge".
-- [Indicators](/indicators) › Export STIX 2.1 downloads the curated set as a bundle: indicator objects with patterns, confidence, valid_until, labels, galaxies, TLP 2.0 markings and a reference to the source. Ids are UUIDv5 from type and value, so re-imports update rather than duplicate.
+- [Indicators](/indicators) › Export STIX 2.1 downloads the curated set as a bundle: indicator objects with patterns, confidence, valid_until, labels, galaxies, TLP 2.0 markings and a reference to the source. Ids are UUIDv5 from type and value, so re-imports update rather than duplicate. Hashes are named by their MISP type (MD5, SHA-1, SHA-256, SHA-512, SHA3, SSDEEP, TLSH), so a 32-character imphash is never exported as an MD5; hash types STIX has no name for (imphash, pehash …) are left out.
 - A profile can also share its curated set to a writable TAXII 2.1 collection on every sync (Distribute › Share to a TAXII collection), with its own TLP ceiling.
 - [STIX Lab](/stix-lab) shows what any bundle or envelope would produce, in your browser, before you connect a feed.
 
@@ -382,7 +386,7 @@ Can I test a lookup with an IP of my own?
 : Yes. On the Lookups page, add it with a 1-hour expiry, and the app publishes it and checks Search for you. It drops out at the first sync after it expires.
 
 What are the runs/… entries in the app's data, and do they clean themselves up?
-: Each is the full record of one sync (its log, counts and per-lookup results), which Activity opens. The app keeps the last 60: each run deletes the record it pushes out of the history, and the scheduler removes older leftovers, 25 every 15 minutes, until only those 60 remain. You can also delete records yourself in Activity.
+: Each is the full record of one sync (its log, counts and per-lookup results), which Activity opens. The app keeps the last 60: each run deletes the record it pushes out of the history, and the scheduler removes older leftovers, 25 every 15 minutes, until only those 60 remain. A record less than a day old is never removed, so a run that just finished never loses its record. You can also delete records yourself in Activity.
 
 What if a sync fails halfway?
 : Nothing is replaced. The previous lookups stay in place and the run log in Activity shows what failed.
@@ -397,6 +401,9 @@ Where is my progress and configuration stored?
 - **A public feed fails:** the run log names it. Untick it in Connections and sync again. A 401 or \`unknown_auth_key\` from an abuse.ch feed means the Auth-Key is missing or wrong.
 - **Lookup missing in a hunt:** run a sync first; hunts read \`<prefix>_all\` in default_search.
 - **Run failed:** the previous lookups stay in place. Open Activity for the run log.
+- **Preview or Test connection says the server took too long:** both answer within 50 seconds with the reason. Retry, or set a shorter time window on the feed; a scheduled sync has a longer budget and pages on its own.
+- **A public feed returned an empty response or a web page:** the feed host is down or showing a maintenance page. The run fails for that reason and the lookups stay as they were; the next sync tries again.
+- **The Lookups page reloaded and asked you to check again:** someone changed the hand edits or exclusion list since you opened it. Review the current list and make your change again.
 - **Is this indicator live in my pipelines?** Open it on Indicators. Where it is live lists each target: live, waiting for deploy, live only if within the group's row cap, or not sent (with the reason: type limit or TLP ceiling).
 - **Stream or Edge pipelines do not see new indicators:** the lookups are saved but not deployed. Open Review and deploy from the banner or Distribution. A disabled deploy button means the group has commits by others that were never deployed: confirm them, or use Commit only and let their owner deploy.
 

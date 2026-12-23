@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.12.3
+Documentation, in-app help, tutorials and the introduction now describe the 1.12.1 and 1.12.2 changes. No change to how the app behaves.
+
+- **Guide (Docs page and `docs/GUIDE.md`):** how values are normalized (trailing dots, bracketed and IPv4-mapped IPv6, host CIDRs) and why CIDR ranges are held back; formula-safe text columns; the never-synced health alert; scheduler order, the 3-minute start rule and the hourly retry of a failed daily feed; hunt schedule times (hourly at :07, every 4 hours, nightly 03:35 UTC); the 50,000 matched-event cap per extra Dataset view on dashboards; STIX hash naming; the MISP fetch window ending at the run's start; public feeds that answer with a web page; changes made in another tab on the Lookups page; run records under a day old are kept; new troubleshooting entries for slow previews and tests.
+- **Help drawer:** new tips on Threat Pulse (health alerts), Guided setup (50-second preview), Lookups (CIDR ranges go on the exclusion list; changes from another tab), Hunts (schedule times, dashboard cap), Connections (confirmed key replacement, missing-credentials warning, 50-second test) and STIX Lab (parses after a pause in typing).
+- **Tutorials:** "Schedule a nightly sweep with an alert" lists the schedule choices and the confirmation wording.
+- **Introduction:** the Fetch and Curate stages mention the time window, web-page responses, normalization and held-back CIDR ranges.
+- **Lookup contract (`docs/LOOKUP_SCHEMA.md`), README and `docs/ARCHITECTURE.md`:** the same rules, plus the paged KV scan for snapshots, `withTimeout`, the prune age and the Lookups stale-write guard.
+
 ## 1.12.2
 The remaining fixes from the full review.
 
